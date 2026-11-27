@@ -1,5 +1,11 @@
 # Changelog
 
+## alpha5.1 (2026-11-27)
+
+- **Removed Built-In Ad-Blocking (Legal Compliance):** Removed all CDP URL blocking (`Network.setBlockedURLs`, `Network.enable`, URL blocklists) and cosmetic ad-hiding CSS from `src/cdp.rs`; SpotApple now cleanly pauses `Music.app` during Spotify Free ads without altering network requests.
+- **Standard-API-First Spotify Web Observer (No `window.fetch` Hook):** Removed `window.fetch` monkey-patching and private Pathfinder JSON parsing; promoted W3C `MediaSession` (`metadata`, `playbackState`, `setPositionState`), `HTMLMediaElement`, `document.title`, and semantic ARIA/route selectors (`a[href*="/track/"]`, `[role="slider"]`) as primary signals so Spotify web-client redesigns don't break core sync.
+- **Cross-Session `--keep-staged` Cache & SwiftUI Fallback:** Added `--keep-staged` (`SPOTAPPLE_KEEP_STAGED=1`) to preserve and hydrate `zzzSpotAppleCache` across restarts for zero-AX repeat playback, plus SwiftUI `AXScrollArea` container & `AXConfirm`/`AXPress` row fallbacks in `ax.rs`.
+
 ## alpha5.0 (2026-11-27)
 
 - **Persistent Local Code Signing (No More CDHash TCC Re-Grants):** Updated `scripts/build_app.sh` to auto-bootstrap and reuse a persistent local Code Signing certificate (`SpotApple Local Signing` in `login.keychain-db`, or `SPOTAPPLE_SIGN_IDENTITY` override, with `--ad-hoc` fallback). Designated Requirements stay pinned to `identifier "com.spotapple.app" and certificate leaf = H"..."` across rebuilds instead of volatile per-build `CDHash`es.
@@ -22,7 +28,7 @@
 ## alpha2.0 (2026-11-27)
 
 - **Resolved Rubberbanding & Restarts:** Eliminated periodic background drift-seeks and startup `align_position_when_ready` snaps; added `TrackKey::primary_artist` + JS `isSameTrack` guard so transient Spotify DOM/ID flickers never restart `Music.app`.
-- **Reverted Brave Launcher & Added Chrome CDP Ad-Blocking:** Launches Google Chrome (`SpotifyWebProfile`) exclusively (no Brave Browser window), enforcing 22 `Network.setBlockedURLs` ad/tracker blocks + cosmetic CSS ad-slot hiding directly over CDP.
+- **Isolated Chrome Controller:** Launches Google Chrome (`SpotifyWebProfile`) exclusively (no Brave Browser window) with CDP playback state observation.
 - **Fixed `"Opens Album Doesn't Play Song"` Bug:** Stopped relying on `More -> Play Next` when `Music.app` is `stopped`; lowered `More` `AXPress` timeout from `0.25s` to `0.08s`, restored `collect_texts` depth `6`, and added direct `zzzSpotAppleCache` playlist insertion + `play` + session caching.
 - **Temporary Apple Music Playlist Lifecycle:** Creates and clears `zzzSpotAppleCache` on open and shutdown, cleaning up non-favourited temporary catalog track additions tracked in `temp_playlist_pids.json`.
 

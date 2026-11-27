@@ -517,6 +517,7 @@ fn find_track_container_fast(win: AXUIElementRef) -> Option<CfRef> {
     queue.push_back((root, 0));
 
     let mut fallback_list: Option<CfRef> = None;
+    let mut fallback_scroll: Option<CfRef> = None;
 
     while let Some((node, depth)) = queue.pop_front() {
         let role = ax_role(node.as_ptr()).unwrap_or_default();
@@ -532,13 +533,22 @@ fn find_track_container_fast(win: AXUIElementRef) -> Option<CfRef> {
         if is_track_container(&role, id.as_deref(), desc.as_deref()) && fallback_list.is_none() {
             fallback_list = unsafe { CfRef::from_borrowed(node.as_ptr()) };
         }
+        // SwiftUI LazyVStack fallback: non-sidebar scroll area containing group rows
+        if role == "AXScrollArea"
+            && fallback_scroll.is_none()
+            && ax_children(node.as_ptr())
+                .iter()
+                .any(|c| matches!(ax_role(c.as_ptr()).as_deref(), Some("AXGroup" | "AXRow")))
+        {
+            fallback_scroll = unsafe { CfRef::from_borrowed(node.as_ptr()) };
+        }
         if depth < 14 {
             for child in ax_children(node.as_ptr()) {
                 queue.push_back((child, depth + 1));
             }
         }
     }
-    fallback_list
+    fallback_list.or(fallback_scroll)
 }
 
 fn extract_candidate_rows(container: AXUIElementRef) -> Vec<CfRef> {
@@ -941,6 +951,17 @@ fn try_trigger_in_window(
         let _ = ax_perform(row.as_ptr(), "AXShowMenu");
     } else if ax_actions(table.as_ptr()).iter().any(|a| a == "AXShowMenu") {
         let _ = ax_perform(table.as_ptr(), "AXShowMenu");
+    } else if !stage_only {
+        let row_acts = ax_actions(row.as_ptr());
+        if row_acts.iter().any(|a| a == "AXConfirm") && ax_perform(row.as_ptr(), "AXConfirm") == 0 {
+            return Ok(Some(CatalogPlayTrigger::StartedDirect));
+        }
+        if row_acts.iter().any(|a| a == "AXPress") && ax_perform(row.as_ptr(), "AXPress") == 0 {
+            return Ok(Some(CatalogPlayTrigger::StartedDirect));
+        }
+        return Err(AxPlayError::Other(
+            "Could not find 'More' button or context menu on Music.app track row".to_string(),
+        ));
     } else {
         return Err(AxPlayError::Other(
             "Could not find 'More' button or context menu on Music.app track row".to_string(),

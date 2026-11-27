@@ -156,6 +156,40 @@ pub async fn clear_temp_playlist(session_pids: &[String]) -> Result<(), String> 
     ensure_and_clear_temp_playlist(session_pids).await
 }
 
+pub async fn ensure_and_load_temp_playlist_tracks() -> Result<Vec<(String, String)>, String> {
+    let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
+    let script = format!(
+        r#"tell application "Music"
+    if not (exists user playlist "{pname}") then
+        make new user playlist with properties {{name:"{pname}"}}
+        return ""
+    end if
+    set pl to user playlist "{pname}"
+    set n to count of tracks of pl
+    if n = 0 then return ""
+    set outRows to {{}}
+    repeat with i from 1 to n
+        set t to track i of pl
+        set end of outRows to ((persistent ID of t as text) & tab & (name of t as text))
+    end repeat
+    set AppleScript's text item delimiters to linefeed
+    return outRows as text
+end tell"#
+    );
+    let raw = run_osa_source(script).await?;
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        if let Some((pid, name)) = line.split_once('\t') {
+            let pid = pid.trim().to_string();
+            let name = name.trim().to_string();
+            if is_valid_persistent_id(&pid) && !name.is_empty() {
+                rows.push((pid, name));
+            }
+        }
+    }
+    Ok(rows)
+}
+
 pub async fn play_library_track(persistent_id: &str) -> Result<(), String> {
     if !is_valid_persistent_id(persistent_id) {
         return Err("Invalid Apple Music persistent ID".to_string());

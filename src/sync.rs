@@ -191,6 +191,25 @@ impl SyncEngine {
         Ok(count)
     }
 
+    pub async fn hydrate_staged_tracks(&self, tracks: Vec<(String, String)>) -> usize {
+        if tracks.is_empty() {
+            return 0;
+        }
+        let mut sc = self.session_cache.lock().await;
+        let mut added = 0usize;
+        for (pid, name) in tracks {
+            let nt = normalize_title(&name);
+            if !nt.is_empty() {
+                sc.by_norm_title.insert(nt, pid.clone());
+                if !sc.added_pids.contains(&pid) {
+                    sc.added_pids.push(pid);
+                }
+                added += 1;
+            }
+        }
+        added
+    }
+
     pub fn mark_ax_prompted(&mut self) {
         self.prompted_ax = true;
     }
@@ -218,6 +237,9 @@ impl SyncEngine {
         {
             let mut guard = self.catalog.lock().await;
             guard.save_cache_if_dirty();
+        }
+        if self.config.keep_staged {
+            return;
         }
         let pids = {
             let mut sc = self.session_cache.lock().await;

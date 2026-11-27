@@ -1,6 +1,6 @@
 [package]
 name = "spotapple"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Self-contained macOS app: muted Spotify Web frontend + Apple Music lossless playback engine"
 

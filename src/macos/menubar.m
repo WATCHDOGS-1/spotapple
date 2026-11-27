@@ -86,7 +86,7 @@ bool spotapple_is_adhoc_signed(void) {
         } else {
             btn.title = @"♫ SpotApple";
         }
-        btn.toolTip = @"SpotApple v0.5.0: Spotify Frontend + Apple Music Player";
+        btn.toolTip = @"SpotApple v0.5.1: Spotify Frontend + Apple Music Player";
     }
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"SpotApple"];

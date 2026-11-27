@@ -47,13 +47,31 @@ fn main() {
 }
 
 async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>) {
-    log::info(&format!("SpotApple v0.5.0 | storefront={}", cfg.country));
+    log::info(&format!("SpotApple v0.5.1 | storefront={}", cfg.country));
     menubar::set_status("Starting Apple Music & Spotify...", true);
 
     applescript::ensure_music_launched_background().await;
     let stale_pids = sync::load_temp_pids(&cfg.temp_pids_path);
+    let mut preloaded_staged: Vec<(String, String)> = Vec::new();
     if !cfg.headless_probe {
-        if let Err(e) = applescript::ensure_and_clear_temp_playlist(&stale_pids).await {
+        if cfg.keep_staged {
+            match applescript::ensure_and_load_temp_playlist_tracks().await {
+                Ok(rows) => {
+                    log::info(&format!(
+                        "[INIT] Preserved {} staged tracks in {} (--keep-staged)",
+                        rows.len(),
+                        applescript::TEMP_PLAYLIST_NAME
+                    ));
+                    preloaded_staged = rows;
+                }
+                Err(e) => {
+                    log::error(&format!(
+                        "[WARN] Could not load temporary playlist {}: {e}",
+                        applescript::TEMP_PLAYLIST_NAME
+                    ));
+                }
+            }
+        } else if let Err(e) = applescript::ensure_and_clear_temp_playlist(&stale_pids).await {
             log::error(&format!(
                 "[WARN] Could not prepare temporary playlist {}: {e}",
                 applescript::TEMP_PLAYLIST_NAME
@@ -116,6 +134,9 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
     });
 
     let mut engine = SyncEngine::new(cfg.clone(), library, catalog);
+    if !preloaded_staged.is_empty() {
+        engine.hydrate_staged_tracks(preloaded_staged).await;
+    }
     if !cfg.headless_probe && !ax::is_process_trusted() {
         log::info("[WARN] Accessibility permission needed (enable SpotApple in System Settings)");
         menubar::set_status(menubar::accessibility_needed_status(), true);

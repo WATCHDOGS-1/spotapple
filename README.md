@@ -4,14 +4,14 @@
   <p><strong>UMMM I LIKE APPLE MUSIC AUDIO QUAL AND SPOTIFYS ALGO SO WHY DONT I COMBINED BOTH</strong></p>
 </div>
 
-SpotApple (`v0.5.0` / `alpha5.0`) turns that exact thought into a fast native macOS menu bar app built in Rust and Objective-C/AppKit. It opens a muted, ad-blocked Chrome `--app` window running `open.spotify.com` for Spotify's algorithm, search, and playlists, and mirrors playback live into Apple's native `Music.app` in lossless & Hi-Res audio.
+SpotApple (`v0.5.1` / `alpha5.1`) turns that exact thought into a fast native macOS menu bar app built in Rust and Objective-C/AppKit. It opens a muted Chrome `--app` window running `open.spotify.com` for Spotify's algorithm, search, and playlists, and mirrors playback live into Apple's native `Music.app` in lossless & Hi-Res audio.
 
 ---
 
 ## Platform Support & Roadmap
 
-- **macOS (`macOS 13.0+`):** Available now (`v0.5.0` / `alpha5.0`).
-- **Windows (`Windows 10 / 11`):** **Coming soon** — a native Windows edition is on the roadmap and will drop soon, bringing the same muted Spotify Web controller + CDP ad-blocking synced directly to the native Apple Music app on Windows.
+- **macOS (`macOS 13.0+`):** Available now (`v0.5.1` / `alpha5.1`).
+- **Windows (`Windows 10 / 11`):** **Coming soon** — a native Windows edition is on the roadmap and will drop soon, bringing the same muted Spotify Web controller synced directly to the native Apple Music app on Windows.
 
 ---
 
@@ -27,14 +27,23 @@ Before using SpotApple for daily listening, **transfer your existing playlists f
 ## Features
 
 - **Native Apple Music Playback (`Music.app`):** Streams matching songs in lossless/Hi-Res directly from your Apple Music library or the Apple Music catalog.
-- **Persistent Local Code Signing (`v0.5.0`):** `build_app.sh` automatically creates and reuses a local `SpotApple Local Signing` certificate in your Login Keychain (`identifier "com.spotapple.app" and certificate leaf = ...`) instead of ephemeral ad-hoc `CDHash`es—so Accessibility & Automation permissions survive future rebuilds without re-adding the app.
-- **Hardened `Music.app` Accessibility Engine (`v0.5.0`):** Prioritizes locale-independent `AXIdentifier`s (`trackTable`, `actionButton`, `favoriteBtn`, `secondaryLine`, `play`), multi-container (`AXTable` / `AXList` / `AXRows`) traversal, disc-divider filtering for singles, duration disambiguation, `AXShowMenu` fallback, and recursive `Add to Playlist` submenu expansion.
-- **Live Library Refresh & Rate-Limit Resilience (`v0.5.0`):** Includes a **Refresh Apple Music Library** menu bar action to pick up newly added Apple Music tracks immediately without restarting, plus throttled prefetch concurrency and `music.apple.com` storefront web fallback when `itunes.apple.com` returns HTTP 403.
-- **Background `zzzSpotAppleCache` Pre-Staging:** Resolves viewport-visible Spotify playlist and search tracks concurrently (`window.fetch` Pathfinder hook + `100ms` DOM observer) and silently pre-stages upcoming non-library tracks into a hidden-at-bottom temporary playlist (`zzzSpotAppleCache`) while `Music.app` is in the background. Clicking a pre-staged track dispatches playback in `~8–35ms` IPC instead of opening album pages (`2–5s`).
+- **Persistent Local Code Signing (`v0.5.x`):** `build_app.sh` automatically creates and reuses a local `SpotApple Local Signing` certificate in your Login Keychain (`identifier "com.spotapple.app" and certificate leaf = ...`) instead of ephemeral ad-hoc `CDHash`es—so Accessibility & Automation permissions survive future rebuilds without re-adding the app.
+- **Standard-API-First Spotify Sync (`v0.5.1`):** Observes playback primarily through W3C web standards (`navigator.mediaSession.metadata`, `playbackState`, `setPositionState`, `HTMLMediaElement`, and `document.title`) with semantic link/slider fallbacks (`a[href*="/track/"]`, `[role="slider"]`)—no `window.fetch` monkey-patching and no CDP network blocking.
+- **Hardened `Music.app` Accessibility Engine (`v0.5.x`):** Prioritizes locale-independent `AXIdentifier`s (`trackTable`, `actionButton`, `favoriteBtn`, `secondaryLine`, `play`), multi-container (`AXTable` / `AXList` / `AXScrollArea` / `AXRows`) traversal, disc-divider filtering for singles, duration disambiguation, `AXShowMenu` / `AXConfirm` fallback, and recursive `Add to Playlist` submenu expansion.
+- **Live Library Refresh & `--keep-staged` Mode (`v0.5.x`):** Includes a **Refresh Apple Music Library** menu bar action to pick up newly added Apple Music tracks immediately without restarting, throttled prefetch concurrency with `music.apple.com` storefront fallback on iTunes HTTP 403, and optional `--keep-staged` (`SPOTAPPLE_KEEP_STAGED=1`) to reuse `zzzSpotAppleCache` across restarts with zero Accessibility UI clicks.
+- **Background `zzzSpotAppleCache` Pre-Staging:** Resolves visible Spotify playlist/search rows via a lightweight `100ms` semantic DOM observer and silently pre-stages upcoming non-library tracks into `zzzSpotAppleCache` while `Music.app` stays in the background (`~8–35ms` playback dispatch on click instead of `2–5s`).
 - **Preemptive Sync Engine:** Live clicks preempt background HTTP prefetch (`live_resolving`) and background UI staging (`stage_gen`) within `12ms` so Apple Music responds immediately to whatever song you clicked last.
-- **Zero-Rubberband Seek & Track Sync:** Ignores phantom `<audio>.seeked` / buffer-recovery jumps from the muted Chrome player, snapping `Music.app` only on explicit user scrubs (`pointerdown` / `pointerup` / arrow keys) using exact CSS progress-bar fractions.
-- **Isolated Chrome + Built-In Ad-Blocking:** Launches Google Chrome (`SpotifyWebProfile`, `--mute-audio`, never Brave) with 22 Chrome DevTools Protocol (`Network.setBlockedURLs`) URL blocks for Spotify/ad-tech domains and cosmetic ad-slot hiding.
-- **Automatic Cleanup:** Creates and clears temporary entries in `zzzSpotAppleCache` on startup and clean quit (removing non-favorited temporary library additions tracked in `temp_playlist_pids.json`).
+- **Zero-Rubberband Seek & Track Sync:** Ignores phantom `<audio>.seeked` / buffer-recovery jumps from the muted Chrome player, snapping `Music.app` only on explicit user scrubs (`pointerdown` / `pointerup` / arrow keys).
+- **Isolated Chrome Profile & Clean Ad Handling:** Launches Google Chrome (`SpotifyWebProfile`, `--mute-audio`) cleanly without modifying network traffic; automatically pauses `Music.app` during Spotify Free ads and resumes when your next song starts.
+- **Automatic Cleanup (Default):** Creates and clears temporary entries in `zzzSpotAppleCache` on startup and clean quit (removing non-favorited temporary library additions tracked in `temp_playlist_pids.json`), unless `--keep-staged` is enabled.
+
+---
+
+## No Built-In Ad-Blocking (Legal Notice)
+
+SpotApple ships **without any built-in ad-blocking, tracker blocking, or network request interception** for legal and platform-compliance reasons. During Spotify Free ads, SpotApple simply pauses `Music.app` until music playback resumes.
+
+If you want to add custom local ad-blocking or browser extensions to your own private local build, ask your own AI coding assistant (such as **Antigravity**, **Claude**, or **Codex**) to add it locally for your personal setup.
 
 ---
 
@@ -109,6 +118,7 @@ When running the binary directly:
 spotapple [OPTIONS]
   -c, --country <CODE>    Apple Music 2-letter storefront (auto-detected from macOS locale)
   -d, --drift <SECS>      User scrub delta threshold in seconds (default: 1.6)
+  --keep-staged           Keep zzzSpotAppleCache across restarts (zero-AX repeat plays)
   -v, --verbose           Verbose event/search logging
   -h, --help              Show help
 ```
@@ -122,6 +132,6 @@ Local files stored outside the repository:
 
 ## Documentation
 
-- [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha5.0`)
+- [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha5.1`)
 - [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — OS/latency boundaries and local signing notes
 - [LICENSE](LICENSE) — MIT License

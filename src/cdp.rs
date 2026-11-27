@@ -15,31 +15,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-const ADBLOCK_URL_PATTERNS: &[&str] = &[
-    "*://*.doubleclick.net/*",
-    "*://*.googlesyndication.com/*",
-    "*://*.googleadservices.com/*",
-    "*://adservice.google.com/*",
-    "*://*.moatads.com/*",
-    "*://*.scorecardresearch.com/*",
-    "*://*.pubmatic.com/*",
-    "*://*.rubiconproject.com/*",
-    "*://*.openx.net/*",
-    "*://*.adnxs.com/*",
-    "*://*.criteo.com/*",
-    "*://*.outbrain.com/*",
-    "*://*.taboola.com/*",
-    "*://adeventtracker.spotify.com/*",
-    "*://analytics.spotify.com/*",
-    "*://log2.spotify.com/*",
-    "*://pixel.spotify.com/*",
-    "*://spclient.wg.spotify.com/ads/*",
-    "*://spclient.wg.spotify.com/ad-logic/*",
-    "*://*.spotify.com/ads/*",
-    "*://*.spotify.com/ad-logic/*",
-    "*://*.spotify.com/gabo-receiver-service/*",
-];
-
 const INJECTED_OBSERVER_JS: &str = r#"
 (() => {
   const host = (location.hostname || "").toLowerCase();
@@ -54,22 +29,6 @@ const INJECTED_OBSERVER_JS: &str = r#"
     return;
   }
   window.__spotappleInstalled = true;
-
-  // Lightweight cosmetic ad-hider (equivalent to uBO element hiding on open.spotify.com)
-  try {
-    if (!document.getElementById("__spotapple_adblock_css")) {
-      const style = document.createElement("style");
-      style.id = "__spotapple_adblock_css";
-      style.textContent = [
-        '[data-testid="ad-slot"]',
-        '[data-testid="ad-slot-container"]',
-        '[data-testid="billboard-slot"]',
-        '[data-testid="hpto-slot"]',
-        '[data-testid="leaderboard-ad"]'
-      ].join(",") + " { display: none !important; }";
-      (document.head || document.documentElement)?.appendChild(style);
-    }
-  } catch (_) {}
 
   let activeMediaEl = null;
   let lastTrackKey = "";
@@ -88,10 +47,12 @@ const INJECTED_OBSERVER_JS: &str = r#"
   let heartbeatTimer = null;
   let observedNode = null;
   let observer = null;
+  let titleObserver = null;
   let mainObserver = null;
   let observedMain = null;
   let prefetchTimer = null;
   let lastHref = location.href;
+  let msPosState = null; // { durationMs, positionMs, playbackRate, updatedAtMs }
   const seenPrefetchKeys = new Set();
 
   function parseTimeStr(s) {
@@ -157,106 +118,13 @@ const INJECTED_OBSERVER_JS: &str = r#"
     }
   }
 
-  function extractTracksFromApiJson(root) {
-    const found = [];
-    const stack = [root];
-    let visited = 0;
-    while (stack.length > 0 && visited < 2200 && found.length < 32) {
-      const cur = stack.pop();
-      visited += 1;
-      if (!cur || typeof cur !== "object") continue;
-      if (Array.isArray(cur)) {
-        for (let i = cur.length - 1; i >= 0; i--) {
-          stack.push(cur[i]);
-        }
-        continue;
-      }
-
-      if (
-        typeof cur.uri === "string" &&
-        cur.uri.startsWith("spotify:track:") &&
-        typeof cur.name === "string" &&
-        cur.name.trim()
-      ) {
-        const trackId = cur.uri.slice("spotify:track:".length);
-        const artistItems = cur.artists?.items || cur.firstArtist?.items || [];
-        const artist = Array.isArray(artistItems)
-          ? artistItems
-              .map((a) => a?.profile?.name || a?.name)
-              .filter(Boolean)
-              .join(", ")
-          : "";
-        const album = cur.albumOfTrack?.name || cur.album?.name || null;
-        const durationMs =
-          cur.duration?.totalMilliseconds || cur.trackDuration?.totalMilliseconds || 0;
-        found.push({
-          trackId,
-          title: cur.name.trim(),
-          artist,
-          album,
-          durationMs: Number.isFinite(durationMs) ? durationMs : 0
-        });
-      } else if (
-        cur.type === "track" &&
-        typeof cur.id === "string" &&
-        typeof cur.name === "string" &&
-        cur.name.trim()
-      ) {
-        const artist = Array.isArray(cur.artists)
-          ? cur.artists.map((a) => a?.name).filter(Boolean).join(", ")
-          : "";
-        found.push({
-          trackId: cur.id,
-          title: cur.name.trim(),
-          artist,
-          album: cur.album?.name || null,
-          durationMs: Number.isFinite(cur.duration_ms) ? cur.duration_ms : 0
-        });
-      }
-
-      for (const k of Object.keys(cur)) {
-        const v = cur[k];
-        if (v && typeof v === "object") stack.push(v);
-      }
-    }
-    if (found.length > 0) {
-      pushPrefetchItems(found);
-    }
-  }
-
-  // Intercept Spotify Web Search / Playlist / Album Pathfinder JSON responses
-  // so tracks resolve in parallel before React finishes rendering DOM rows.
-  try {
-    const origFetch = window.fetch;
-    if (typeof origFetch === "function") {
-      window.fetch = function (...args) {
-        const p = origFetch.apply(this, args);
-        try {
-          const url = typeof args[0] === "string" ? args[0] : (args[0]?.url || "");
-          if (
-            url.includes("pathfinder/v2/query") ||
-            url.includes("spclient.wg.spotify.com/") ||
-            url.includes("/v1/search")
-          ) {
-            p.then((res) => {
-              if (res && res.ok) {
-                return res.clone().json().then((json) => extractTracksFromApiJson(json));
-              }
-            }).catch(() => {});
-          }
-        } catch (_) {}
-        return p;
-      };
-    }
-  } catch (_) {}
-
   function extractTrackFromRow(container) {
     const trackLink = container.querySelector('a[href*="/track/"], [data-testid="internal-track-link"]');
     const col2 = container.querySelector('[aria-colindex="2"]');
     const titleEl =
       trackLink ||
       col2?.querySelector('[data-encore-id="text"][dir="auto"]') ||
-      col2?.querySelector('div[dir="auto"]');
+      col2?.querySelector('div[dir="auto"], span[dir="auto"]');
     const title = titleEl?.textContent?.trim() || "";
     if (!title) return null;
 
@@ -269,7 +137,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
 
     if (!artist) {
       const playLabel = container
-        .querySelector('[aria-colindex="1"] button[aria-label]')
+        .querySelector('[aria-colindex="1"] button[aria-label], button[aria-label^="Play "]')
         ?.getAttribute("aria-label") || "";
       const byIdx = playLabel.lastIndexOf(" by ");
       if (playLabel.startsWith("Play ") && byIdx > 5) {
@@ -279,7 +147,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
 
     const album =
       container
-        .querySelector('[aria-colindex="3"] a[href*="/album/"]')
+        .querySelector('a[href*="/album/"]')
         ?.textContent?.trim() || null;
 
     let durationMs = 0;
@@ -354,11 +222,26 @@ const INJECTED_OBSERVER_JS: &str = r#"
     }, delayMs);
   }
 
-  function readTimelineMs() {
-    const slider =
+  function findPlaybackSlider() {
+    return (
       document.querySelector('[data-testid="playback-progressbar"] input[type="range"]') ||
       document.querySelector('[data-testid="progress-bar"] input[type="range"]') ||
-      document.querySelector('[data-testid="playback-progressbar"] [role="slider"]');
+      document.querySelector('[data-testid="playback-progressbar"] [role="slider"]') ||
+      document.querySelector('footer [role="slider"], footer input[type="range"]') ||
+      document.querySelector('[role="contentinfo"] [role="slider"], [role="contentinfo"] input[type="range"]')
+    );
+  }
+
+  function findProgressBarEl() {
+    const explicit = document.querySelector('[data-testid="progress-bar"]') ||
+      document.querySelector('[data-testid="playback-progressbar"]');
+    if (explicit) return explicit;
+    const slider = findPlaybackSlider();
+    return slider ? (slider.closest('[role="progressbar"]') || slider.parentElement || slider) : null;
+  }
+
+  function readTimelineMs() {
+    const slider = findPlaybackSlider();
     const progressBar = document.querySelector('[data-testid="progress-bar"]');
 
     let durationMs = 0;
@@ -376,6 +259,9 @@ const INJECTED_OBSERVER_JS: &str = r#"
       }
     }
 
+    if (durationMs === 0 && msPosState && msPosState.durationMs > 0) {
+      durationMs = msPosState.durationMs;
+    }
     if (durationMs === 0) {
       durationMs = parseTimeStr(document.querySelector('[data-testid="playback-duration"]')?.textContent);
     }
@@ -388,7 +274,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
       durationMs = Math.round(activeMediaEl.duration * 1000);
     }
 
-    // Prefer exact CSS --progress-bar-transform percentage over quantized 5s range steps
+    // Prefer W3C MediaSession positionState when recent, or exact CSS --progress-bar-transform percentage
     let barPosMs = -1;
     if (progressBar && durationMs > 0) {
       const rawPct = progressBar.style?.getPropertyValue("--progress-bar-transform") || "";
@@ -398,6 +284,15 @@ const INJECTED_OBSERVER_JS: &str = r#"
       }
     }
 
+    let msComputedPosMs = -1;
+    if (msPosState && msPosState.durationMs > 0 && msPosState.positionMs >= 0) {
+      const elapsed = Math.max(0, Date.now() - msPosState.updatedAtMs);
+      const playingNow = navigator.mediaSession?.playbackState === "playing" ||
+        (activeMediaEl && !activeMediaEl.paused);
+      const rate = playingNow ? (msPosState.playbackRate || 1) : 0;
+      msComputedPosMs = Math.round(msPosState.positionMs + elapsed * rate);
+    }
+
     const domTextPosMs = parseTimeStr(
       document.querySelector('[data-testid="playback-position"]')?.textContent
     );
@@ -405,6 +300,8 @@ const INJECTED_OBSERVER_JS: &str = r#"
     let positionMs = 0;
     if (barPosMs >= 0) {
       positionMs = barPosMs;
+    } else if (msComputedPosMs >= 0) {
+      positionMs = msComputedPosMs;
     } else if (sliderPosMs >= 0) {
       positionMs = sliderPosMs;
     } else if (domTextPosMs > 0) {
@@ -420,32 +317,41 @@ const INJECTED_OBSERVER_JS: &str = r#"
   }
 
   function readState(reason) {
-    const widget = document.querySelector('[data-testid="now-playing-widget"]');
+    const widget =
+      document.querySelector('[data-testid="now-playing-widget"]') ||
+      document.querySelector('footer, [role="contentinfo"]');
     const titleEl =
       document.querySelector('[data-testid="context-item-info-title"] a') ||
       document.querySelector('[data-testid="context-item-link"]') ||
-      document.querySelector('[data-testid="context-item-info-title"]');
+      document.querySelector('[data-testid="context-item-info-title"]') ||
+      widget?.querySelector('a[href*="/track/"]');
     const artistLinks = Array.from(
       document.querySelectorAll('[data-testid="context-item-info-subtitles"] a')
     );
+    const fallbackArtistLinks = artistLinks.length
+      ? artistLinks
+      : Array.from(widget?.querySelectorAll('a[href*="/artist/"]') || []);
 
-    const domTitle = titleEl?.textContent?.trim() || "";
-    const domArtist = artistLinks.map((a) => a.textContent?.trim()).filter(Boolean).join(", ");
     const msMeta = navigator.mediaSession?.metadata;
     const msTitle = msMeta?.title?.trim() || "";
     const msArtist = msMeta?.artist?.trim() || "";
     const msAlbum = msMeta?.album?.trim() || null;
+    const domTitle = titleEl?.textContent?.trim() || "";
+    const domArtist = fallbackArtistLinks.map((a) => a.textContent?.trim()).filter(Boolean).join(", ");
     const docFallback = parseDocumentTitle();
 
-    const playBtn = document.querySelector('[data-testid="control-button-playpause"]');
+    const playBtn =
+      document.querySelector('[data-testid="control-button-playpause"]') ||
+      widget?.querySelector('button[aria-label*="Pause"], button[aria-label*="Play"]');
     const playLabel = (playBtn?.getAttribute("aria-label") || "").toLowerCase();
     const adNode =
       document.querySelector('[data-testid="ad-slot"]') ||
       document.querySelector('[data-testid="context-item-info-ad-title"]');
     const widgetLabel = (widget?.getAttribute("aria-label") || "").toLowerCase();
 
-    const title = domTitle || msTitle || docFallback?.title || "";
-    const artist = domArtist || msArtist || docFallback?.artist || "";
+    // Prefer W3C MediaSession metadata when available, falling back to semantic DOM / document.title
+    const title = msTitle || domTitle || docFallback?.title || "";
+    const artist = msArtist || domArtist || docFallback?.artist || "";
     const isAd =
       Boolean(adNode) ||
       widgetLabel.includes("advertisement") ||
@@ -454,13 +360,13 @@ const INJECTED_OBSERVER_JS: &str = r#"
       (title.toLowerCase() === "spotify" && !artist);
 
     let isPlaying = false;
-    if (playLabel.includes("pause")) {
-      isPlaying = true;
-    } else if (playLabel.includes("play")) {
-      isPlaying = false;
-    } else if (navigator.mediaSession?.playbackState === "playing") {
+    if (navigator.mediaSession?.playbackState === "playing") {
       isPlaying = true;
     } else if (navigator.mediaSession?.playbackState === "paused") {
+      isPlaying = false;
+    } else if (playLabel.includes("pause")) {
+      isPlaying = true;
+    } else if (playLabel.includes("play")) {
       isPlaying = false;
     } else if (activeMediaEl) {
       isPlaying = !activeMediaEl.paused;
@@ -614,9 +520,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
       pointerSeekActive = false;
       pendingScrubSeek = true;
       lastUserInteractAt = Date.now();
-      const bar =
-        document.querySelector('[data-testid="progress-bar"]') ||
-        document.querySelector('[data-testid="playback-progressbar"]');
+      const bar = findProgressBarEl();
       if (bar) {
         const rect = bar.getBoundingClientRect();
         const { durationMs } = readTimelineMs();
@@ -626,6 +530,27 @@ const INJECTED_OBSERVER_JS: &str = r#"
         }
       }
       setTimeout(() => scheduleRead("slider_seek"), 150);
+    },
+    true
+  );
+
+  // Document-wide fallback pointerdown/keydown on any slider in case Spotify changes progress-bar test IDs
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const bar = findProgressBarEl();
+      const onSlider = Boolean(
+        targetEl &&
+          (targetEl.closest('[role="slider"], input[type="range"], [data-testid*="progress"]') ||
+            (bar && bar.contains(targetEl)))
+      );
+      if (onSlider) {
+        pointerSeekActive = true;
+        posAtPointerDownMs = readTimelineMs().positionMs;
+        lastClickFracPosMs = -1;
+        lastUserInteractAt = Date.now();
+      }
     },
     true
   );
@@ -658,10 +583,39 @@ const INJECTED_OBSERVER_JS: &str = r#"
             get: desc.get,
             set(val) {
               desc.set.call(this, val);
+              if (prop === "metadata") msPosState = null;
               scheduleRead("mediasession_" + prop);
             }
           });
         }
+      }
+      if (typeof msProto.setPositionState === "function") {
+        const origSetPos = msProto.setPositionState;
+        msProto.setPositionState = function (state) {
+          try {
+            if (state && Number.isFinite(state.duration) && state.duration > 0) {
+              const prevPosMs = msPosState?.positionMs ?? -1;
+              const newPosMs = Number.isFinite(state.position) ? Math.round(state.position * 1000) : 0;
+              msPosState = {
+                durationMs: Math.round(state.duration * 1000),
+                positionMs: newPosMs,
+                playbackRate: Number.isFinite(state.playbackRate) ? state.playbackRate : 1,
+                updatedAtMs: Date.now()
+              };
+              if (
+                prevPosMs >= 0 &&
+                Date.now() - lastUserInteractAt < 1800 &&
+                Math.abs(newPosMs - prevPosMs) > 1500
+              ) {
+                pendingScrubSeek = true;
+                scheduleRead("seeked");
+              }
+            } else {
+              msPosState = null;
+            }
+          } catch (_) {}
+          return origSetPos.apply(this, arguments);
+        };
       }
     }
   } catch (_) {}
@@ -676,6 +630,12 @@ const INJECTED_OBSERVER_JS: &str = r#"
       schedulePrefetch(100);
     }
 
+    const titleEl = document.querySelector("title");
+    if (titleEl && !titleObserver) {
+      titleObserver = new MutationObserver(() => scheduleRead("title_mutation"));
+      titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+    }
+
     const mainNode = document.querySelector("main") || document.body;
     if (mainNode && mainNode !== observedMain) {
       if (mainObserver) mainObserver.disconnect();
@@ -688,7 +648,8 @@ const INJECTED_OBSERVER_JS: &str = r#"
     const target =
       document.querySelector('[data-testid="now-playing-bar"]') ||
       document.querySelector('[data-testid="now-playing-widget"]') ||
-      document.querySelector("footer");
+      document.querySelector('footer, [role="contentinfo"]') ||
+      document.body;
 
     if (target && target !== observedNode) {
       if (observer) observer.disconnect();
@@ -701,22 +662,9 @@ const INJECTED_OBSERVER_JS: &str = r#"
         attributes: true,
         attributeFilter: ["aria-label", "href"]
       });
-      const bar =
-        target.querySelector('[data-testid="playback-progressbar"]') ||
-        target.querySelector('[data-testid="progress-bar"]') ||
-        target;
+      const bar = findProgressBarEl() || target;
       if (!bar.__spotappleBarHooked) {
         bar.__spotappleBarHooked = true;
-        bar.addEventListener(
-          "pointerdown",
-          () => {
-            pointerSeekActive = true;
-            posAtPointerDownMs = readTimelineMs().positionMs;
-            lastClickFracPosMs = -1;
-            lastUserInteractAt = Date.now();
-          },
-          true
-        );
         bar.addEventListener(
           "keydown",
           (e) => {
@@ -1067,29 +1015,23 @@ pub async fn run_cdp_loop(
         let setup_msgs = [
             json!({"id": next_id, "method": "Runtime.enable"}),
             json!({"id": next_id + 1, "method": "Page.enable"}),
-            json!({"id": next_id + 2, "method": "Network.enable"}),
             json!({
-                "id": next_id + 3,
-                "method": "Network.setBlockedURLs",
-                "params": {"urls": ADBLOCK_URL_PATTERNS}
-            }),
-            json!({
-                "id": next_id + 4,
+                "id": next_id + 2,
                 "method": "Runtime.addBinding",
                 "params": {"name": "__spotapple_push"}
             }),
             json!({
-                "id": next_id + 5,
+                "id": next_id + 3,
                 "method": "Page.addScriptToEvaluateOnNewDocument",
                 "params": {"source": observer_js}
             }),
             json!({
-                "id": next_id + 6,
+                "id": next_id + 4,
                 "method": "Runtime.evaluate",
                 "params": {"expression": observer_js}
             }),
         ];
-        next_id += 7;
+        next_id += 5;
 
         let mut setup_ok = true;
         for m in setup_msgs {
@@ -1106,10 +1048,7 @@ pub async fn run_cdp_loop(
         if first_attach {
             first_attach = false;
             handle.activate_browser_window();
-            log::info(&format!(
-                "[INIT] Chrome CDP attached ({} ad/tracker URL rules active)",
-                ADBLOCK_URL_PATTERNS.len()
-            ));
+            log::info("[INIT] Chrome CDP attached to Spotify Web player");
         }
         status_cb("Connected — play any song in Spotify");
 
@@ -1195,5 +1134,14 @@ mod tests {
         assert!(!prod_js.contains("__SPOTAPPLE_ALLOW_BLANK__"));
         let probe_js = render_observer_js(true);
         assert!(probe_js.contains("const allowBlank = true;"));
+    }
+
+    #[test]
+    fn observer_has_no_adblock_or_fetch_hook_and_uses_mediasession() {
+        let js = render_observer_js(false);
+        assert!(!js.contains("adblock"));
+        assert!(!js.contains("window.fetch"));
+        assert!(js.contains("setPositionState"));
+        assert!(js.contains("navigator.mediaSession"));
     }
 }

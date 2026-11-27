@@ -11,6 +11,7 @@ pub struct Config {
     pub profile_dir: PathBuf,
     pub log_path: PathBuf,
     pub verbose: bool,
+    pub keep_staged: bool,
     pub headless_probe: bool,
 }
 
@@ -19,6 +20,9 @@ impl Config {
         let mut country: Option<String> = None;
         let mut drift_tolerance_secs: f64 = 1.6;
         let mut verbose = false;
+        let mut keep_staged = env::var("SPOTAPPLE_KEEP_STAGED")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false);
         let mut headless_probe = false;
 
         let mut args = env::args().skip(1);
@@ -37,6 +41,9 @@ impl Config {
                 "-v" | "--verbose" => {
                     verbose = true;
                 }
+                "--keep-staged" => {
+                    keep_staged = true;
+                }
                 "--headless-probe" => {
                     headless_probe = true;
                 }
@@ -47,6 +54,7 @@ impl Config {
                          OPTIONS:\n  \
                            -c, --country <CODE>    Apple Music 2-letter storefront (auto-detected)\n  \
                            -d, --drift <SECS>      Seek/drift resync threshold in seconds (default: 1.6)\n  \
+                           --keep-staged           Keep zzzSpotAppleCache across restarts (zero-AX repeat plays)\n  \
                            -v, --verbose           Verbose logging\n  \
                            -h, --help              Show this help"
                     );
@@ -82,6 +90,7 @@ impl Config {
             profile_dir,
             log_path: log_dir.join("spotapple.log"),
             verbose,
+            keep_staged,
             headless_probe,
         })
     }
