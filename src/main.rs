@@ -1,3 +1,4 @@
+mod benchmark;
 mod catalog;
 mod cdp;
 mod config;
@@ -5,17 +6,75 @@ mod library;
 mod log;
 mod macos;
 mod normalize;
+mod pipeline;
 mod protocol;
 mod sync;
 
 use crate::catalog::CatalogResolver;
 use crate::cdp::BrowserCommand;
-use crate::config::Config;
+use crate::config::{AuthCliAction, Config};
 use crate::library::LibraryIndex;
 use crate::macos::menubar::UiCommand;
+use crate::macos::musickit;
 use crate::macos::{applescript, ax, menubar};
 use crate::sync::SyncEngine;
+use std::io::Read;
 use tokio::sync::mpsc;
+
+fn handle_auth_cli_action(action: AuthCliAction) -> Result<bool, String> {
+    match action {
+        AuthCliAction::None => return Ok(false),
+        AuthCliAction::PrintStatus => {
+            let caps = musickit::probe_capabilities()?;
+            println!("MusicKit entitlement present: {}", caps.has_musickit_entitlement);
+            println!("MusicAuthorization status: {}", caps.music_authorization_status);
+            println!(
+                "MusicLibrary read available (macOS 14+): {} | write available on macOS: {}",
+                caps.music_library_read_available, caps.music_library_write_available
+            );
+            println!(
+                "SystemMusicPlayer available on macOS: {}",
+                caps.system_music_player_available
+            );
+            println!(
+                "Keychain Apple Music Developer Token: {}",
+                if caps.has_developer_token { "configured" } else { "not configured" }
+            );
+            println!(
+                "Keychain Apple Music User Token: {}",
+                if caps.has_user_token { "configured" } else { "not configured" }
+            );
+        }
+        AuthCliAction::SetDeveloperTokenStdin => {
+            let token = read_secret_from_stdin()?;
+            musickit::set_keychain_token(musickit::KEYCHAIN_ACCOUNT_DEVELOPER_TOKEN, &token)?;
+            println!("Stored Apple Music Developer Token in macOS Keychain.");
+        }
+        AuthCliAction::SetUserTokenStdin => {
+            let token = read_secret_from_stdin()?;
+            musickit::set_keychain_token(musickit::KEYCHAIN_ACCOUNT_USER_TOKEN, &token)?;
+            println!("Stored Apple Music User Token in macOS Keychain.");
+        }
+        AuthCliAction::ClearTokens => {
+            musickit::delete_keychain_token(musickit::KEYCHAIN_ACCOUNT_DEVELOPER_TOKEN)?;
+            musickit::delete_keychain_token(musickit::KEYCHAIN_ACCOUNT_USER_TOKEN)?;
+            println!("Cleared stored Apple Music tokens from macOS Keychain.");
+        }
+    }
+    Ok(true)
+}
+
+fn read_secret_from_stdin() -> Result<String, String> {
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("Failed to read token from stdin: {e}"))?;
+    let trimmed = buf.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Empty token provided on stdin".to_string());
+    }
+    Ok(trimmed)
+}
 
 fn main() {
     let cfg = match Config::from_args_and_env() {
@@ -25,6 +84,27 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    match handle_auth_cli_action(cfg.auth_cli_action) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("Auth command failed: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    if cfg.benchmark {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("Tokio runtime init failed");
+        if let Err(e) = rt.block_on(benchmark::run_benchmark_suite(&cfg)) {
+            eprintln!("Benchmark failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     log::init(cfg.log_path.clone(), cfg.verbose);
 
@@ -47,7 +127,36 @@ fn main() {
 }
 
 async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>) {
-    log::info(&format!("SpotApple v0.5.1 | storefront={}", cfg.country));
+    let caps = musickit::probe_capabilities().unwrap_or(musickit::MusicKitCapabilities {
+        status: "unavailable".to_string(),
+        has_musickit_entitlement: false,
+        music_authorization_status: "unknown".to_string(),
+        music_library_read_available: false,
+        music_library_write_available: false,
+        system_music_player_available: false,
+        has_developer_token: false,
+        has_user_token: false,
+    });
+    log::info(&format!(
+        "SpotApple v0.5.1 | storefront={} | mode={} | window={}",
+        cfg.country,
+        if cfg.experimental_prefetch {
+            "experimental-rolling-prefetch"
+        } else {
+            "legacy"
+        },
+        cfg.prefetch_window
+    ));
+    if cfg.experimental_prefetch {
+        log::info(&format!(
+            "[EXP-INIT] MusicKitEntitled={} | ApiCatalog={} | ApiStaging={} | AxFallback={:?}",
+            caps.has_musickit_entitlement,
+            caps.can_use_api_catalog(),
+            caps.can_use_api_staging(),
+            cfg.experimental_ax_fallback
+        ));
+    }
+
     menubar::set_status("Starting Apple Music & Spotify...", true);
 
     applescript::ensure_music_launched_background().await;
@@ -87,6 +196,7 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
 
     let profile_dir = cfg.profile_dir.clone();
     let headless_probe = cfg.headless_probe;
+    let experimental_prefetch = cfg.experimental_prefetch;
     let (browser_res, lib_res) = tokio::join!(
         cdp::launch_isolated_spotify_app(profile_dir, headless_probe),
         LibraryIndex::load_from_music_app()
@@ -128,16 +238,17 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
             |s| menubar::set_status(s, true),
             verbose,
             headless_probe,
+            experimental_prefetch,
         )
         .await;
         let _ = browser_done_tx.send(());
     });
 
-    let mut engine = SyncEngine::new(cfg.clone(), library, catalog);
+    let mut engine = SyncEngine::new(cfg.clone(), library, catalog, caps);
     if !preloaded_staged.is_empty() {
         engine.hydrate_staged_tracks(preloaded_staged).await;
     }
-    if !cfg.headless_probe && !ax::is_process_trusted() {
+    if !cfg.headless_probe && !cfg.experimental_prefetch && !ax::is_process_trusted() {
         log::info("[WARN] Accessibility permission needed (enable SpotApple in System Settings)");
         menubar::set_status(menubar::accessibility_needed_status(), true);
         let _ = menubar::prompt_accessibility();

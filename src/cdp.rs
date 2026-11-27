@@ -20,6 +20,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
   const host = (location.hostname || "").toLowerCase();
   const isSpotifyHost = host === "open.spotify.com" || host.endsWith(".spotify.com");
   const allowBlank = __SPOTAPPLE_ALLOW_BLANK__;
+  const experimentalPrefetch = __SPOTAPPLE_EXPERIMENTAL_PREFETCH__;
   const isBlank = location.href === "about:blank" || location.protocol === "about:";
   if (!isSpotifyHost && !(allowBlank && isBlank)) {
     return;
@@ -53,6 +54,9 @@ const INJECTED_OBSERVER_JS: &str = r#"
   let prefetchTimer = null;
   let lastHref = location.href;
   let msPosState = null; // { durationMs, positionMs, playbackRate, updatedAtMs }
+  let currentTrackSnapshot = { trackId: null, normTitle: "", normArtist: "" };
+  let queueEpoch = 0;
+  let lastWindowSig = "";
   const seenPrefetchKeys = new Set();
 
   function parseTimeStr(s) {
@@ -91,17 +95,19 @@ const INJECTED_OBSERVER_JS: &str = r#"
     return null;
   }
 
-  function pushPrefetchItems(candidates) {
+  function pushPrefetchItems(candidates, epoch) {
     if (!candidates || !candidates.length) return;
     const batch = [];
     for (const item of candidates) {
       if (!item || !item.title) continue;
       const dedupKey =
         item.trackId || `${item.title.toLowerCase()}|${(item.artist || "").toLowerCase()}`;
-      if (seenPrefetchKeys.has(dedupKey)) continue;
-      seenPrefetchKeys.add(dedupKey);
-      if (seenPrefetchKeys.size > 2000) {
-        seenPrefetchKeys.clear();
+      if (!experimentalPrefetch) {
+        if (seenPrefetchKeys.has(dedupKey)) continue;
+        seenPrefetchKeys.add(dedupKey);
+        if (seenPrefetchKeys.size > 2000) {
+          seenPrefetchKeys.clear();
+        }
       }
       batch.push(item);
       if (batch.length >= 24) break;
@@ -111,6 +117,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
         window.__spotapple_push(
           JSON.stringify({
             kind: "prefetch",
+            queueEpoch: epoch,
             prefetch: batch
           })
         );
@@ -173,44 +180,183 @@ const INJECTED_OBSERVER_JS: &str = r#"
     return trackLink.closest('[data-testid="tracklist-row"], [role="row"]') || trackLink.parentElement;
   }
 
+  function normSimple(s) {
+    return (s || "").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+
+  function rowMatchesCurrent(row, item) {
+    if (!item) return false;
+    if (currentTrackSnapshot.trackId && item.trackId && item.trackId === currentTrackSnapshot.trackId) {
+      return true;
+    }
+    const pauseBtn = row?.querySelector?.('button[aria-label^="Pause "]');
+    if (pauseBtn) return true;
+    if (!currentTrackSnapshot.normTitle) return false;
+    const rt = normSimple(item.title);
+    if (rt !== currentTrackSnapshot.normTitle) return false;
+    if (!currentTrackSnapshot.normArtist) return true;
+    const ra = normSimple(item.artist);
+    return !ra || ra.includes(currentTrackSnapshot.normArtist) || currentTrackSnapshot.normArtist.includes(ra);
+  }
+
+  function collectQueuePanelTracks() {
+    const queueRoot =
+      document.querySelector('[data-testid="queue-panel"]') ||
+      document.querySelector('aside[aria-label*="Queue"]') ||
+      document.querySelector('section[aria-label*="Queue"]') ||
+      (location.pathname.startsWith("/queue") ? document.querySelector("main") : null);
+    if (!queueRoot) return [];
+
+    const out = [];
+    const seen = new Set();
+    const rows = queueRoot.querySelectorAll('[data-testid="tracklist-row"], [role="row"]');
+    for (const row of rows) {
+      const item = extractTrackFromRow(row);
+      if (!item) continue;
+      if (rowMatchesCurrent(row, item) && out.length === 0) continue;
+      const k = item.trackId || `${normSimple(item.title)}|${normSimple(item.artist)}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      item.source = "queue_panel";
+      out.push(item);
+      if (out.length >= 24) break;
+    }
+    return out;
+  }
+
   function collectAndSendPrefetch() {
     try {
-      const visibleEntries = [];
-      const offscreenEntries = [];
-      const vh = window.innerHeight || 900;
+      if (!experimentalPrefetch) {
+        const visibleEntries = [];
+        const offscreenEntries = [];
+        const vh = window.innerHeight || 900;
 
-      const classifyAndPush = (el, item) => {
-        if (!item) return;
-        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-        if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 220) {
-          visibleEntries.push(item);
-        } else {
-          offscreenEntries.push(item);
-        }
-      };
-
-      const structuredRows = document.querySelectorAll(
-        '[data-testid="tracklist-row"], [role="row"]'
-      );
-      for (const row of structuredRows) {
-        classifyAndPush(row, extractTrackFromRow(row));
-        if (visibleEntries.length + offscreenEntries.length >= 30) break;
-      }
-
-      if (visibleEntries.length + offscreenEntries.length < 30) {
-        const links = document.querySelectorAll('main a[href*="/track/"]');
-        for (const link of links) {
-          if (link.closest('[data-testid="now-playing-widget"]')) continue;
-          const container = findRowContainerForLink(link);
-          if (container) {
-            classifyAndPush(container, extractTrackFromRow(container));
+        const classifyAndPush = (el, item) => {
+          if (!item) return;
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 220) {
+            visibleEntries.push(item);
+          } else {
+            offscreenEntries.push(item);
           }
+        };
+
+        const structuredRows = document.querySelectorAll(
+          '[data-testid="tracklist-row"], [role="row"]'
+        );
+        for (const row of structuredRows) {
+          classifyAndPush(row, extractTrackFromRow(row));
           if (visibleEntries.length + offscreenEntries.length >= 30) break;
         }
+
+        if (visibleEntries.length + offscreenEntries.length < 30) {
+          const links = document.querySelectorAll('main a[href*="/track/"]');
+          for (const link of links) {
+            if (link.closest('[data-testid="now-playing-widget"]')) continue;
+            const container = findRowContainerForLink(link);
+            if (container) {
+              classifyAndPush(container, extractTrackFromRow(container));
+            }
+            if (visibleEntries.length + offscreenEntries.length >= 30) break;
+          }
+        }
+
+        const ordered = visibleEntries.concat(offscreenEntries).slice(0, 24);
+        pushPrefetchItems(ordered, 0);
+        return;
       }
 
-      const ordered = visibleEntries.concat(offscreenEntries).slice(0, 24);
-      pushPrefetchItems(ordered);
+      // Experimental rolling detector:
+      // 1) Explicit Spotify Queue panel / /queue view (true Up Next)
+      // 2) Rows immediately following the currently playing row in <main>
+      // 3) Visible-first fallback rows in <main>
+      const ordered = [];
+      const seen = new Set();
+      const pushUnique = (item, src) => {
+        if (!item) return;
+        const k = item.trackId || `${normSimple(item.title)}|${normSimple(item.artist)}`;
+        if (seen.has(k)) return;
+        seen.add(k);
+        item.source = item.source || src;
+        item.queuePosition = ordered.length;
+        ordered.push(item);
+      };
+
+      for (const qItem of collectQueuePanelTracks()) {
+        pushUnique(qItem, "queue_panel");
+        if (ordered.length >= 24) break;
+      }
+
+      const mainScope = document.querySelector("main") || document.body;
+      const rows = Array.from(
+        mainScope.querySelectorAll('[data-testid="tracklist-row"], [role="row"]')
+      );
+      const parsedRows = [];
+      let activeIdx = -1;
+      for (const row of rows) {
+        if (row.closest('[data-testid="queue-panel"]')) continue;
+        const item = extractTrackFromRow(row);
+        if (!item) continue;
+        const idx = parsedRows.length;
+        parsedRows.push({ row, item });
+        if (activeIdx < 0 && rowMatchesCurrent(row, item)) {
+          activeIdx = idx;
+        }
+      }
+
+      if (activeIdx >= 0) {
+        for (let i = activeIdx + 1; i < parsedRows.length && ordered.length < 24; i++) {
+          pushUnique(parsedRows[i].item, "tracklist_after_current");
+        }
+      }
+
+      if (ordered.length < 16) {
+        const vh = window.innerHeight || 900;
+        const visible = [];
+        const offscreen = [];
+        for (const { row, item } of parsedRows) {
+          if (rowMatchesCurrent(row, item)) continue;
+          const rect = row.getBoundingClientRect ? row.getBoundingClientRect() : null;
+          if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 240) {
+            visible.push(item);
+          } else {
+            offscreen.push(item);
+          }
+        }
+        if (visible.length + offscreen.length < 16) {
+          const links = mainScope.querySelectorAll('a[href*="/track/"]');
+          for (const link of links) {
+            if (link.closest('[data-testid="now-playing-widget"]')) continue;
+            const container = findRowContainerForLink(link);
+            const item = container ? extractTrackFromRow(container) : null;
+            if (!item) continue;
+            const rect = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
+            if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 240) {
+              visible.push(item);
+            } else {
+              offscreen.push(item);
+            }
+            if (visible.length + offscreen.length >= 24) break;
+          }
+        }
+        for (const item of visible.concat(offscreen)) {
+          if (ordered.length >= 24) break;
+          pushUnique(item, "viewport");
+        }
+      }
+
+      if (!ordered.length) return;
+      const sig =
+        (currentTrackSnapshot.trackId || currentTrackSnapshot.normTitle) +
+        "|" +
+        ordered
+          .slice(0, 12)
+          .map((x) => x.trackId || normSimple(x.title))
+          .join(",");
+      if (sig === lastWindowSig) return;
+      lastWindowSig = sig;
+      queueEpoch += 1;
+      pushPrefetchItems(ordered, queueEpoch);
     } catch (_) {}
   }
 
@@ -378,6 +524,11 @@ const INJECTED_OBSERVER_JS: &str = r#"
 
     const trackId = extractTrackIdFromHref(titleEl?.getAttribute("href") || "");
     const normTitle = title.toLowerCase().replace(/\s+/g, " ").trim();
+    currentTrackSnapshot = {
+      trackId,
+      normTitle,
+      normArtist: artist.toLowerCase().replace(/\s+/g, " ").trim()
+    };
     const trackKey = trackId ? `id:${trackId}` : `t:${normTitle}|${artist.toLowerCase().trim()}`;
 
     const nowMs = Date.now();
@@ -925,11 +1076,16 @@ pub async fn launch_isolated_spotify_app(
     Err("Timed out waiting for Spotify Chrome window CDP endpoint".to_string())
 }
 
-fn render_observer_js(allow_blank: bool) -> String {
-    INJECTED_OBSERVER_JS.replace(
-        "__SPOTAPPLE_ALLOW_BLANK__",
-        if allow_blank { "true" } else { "false" },
-    )
+fn render_observer_js(allow_blank: bool, experimental_prefetch: bool) -> String {
+    INJECTED_OBSERVER_JS
+        .replace(
+            "__SPOTAPPLE_ALLOW_BLANK__",
+            if allow_blank { "true" } else { "false" },
+        )
+        .replace(
+            "__SPOTAPPLE_EXPERIMENTAL_PREFETCH__",
+            if experimental_prefetch { "true" } else { "false" },
+        )
 }
 
 pub async fn run_cdp_loop(
@@ -939,8 +1095,9 @@ pub async fn run_cdp_loop(
     status_cb: impl Fn(&str) + Send + Sync + 'static,
     verbose: bool,
     allow_blank_origin: bool,
+    experimental_prefetch: bool,
 ) {
-    let observer_js = render_observer_js(allow_blank_origin);
+    let observer_js = render_observer_js(allow_blank_origin, experimental_prefetch);
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -1129,19 +1286,24 @@ mod tests {
 
     #[test]
     fn restricts_observer_origin_in_production_mode() {
-        let prod_js = render_observer_js(false);
+        let prod_js = render_observer_js(false, false);
         assert!(prod_js.contains("const allowBlank = false;"));
+        assert!(prod_js.contains("const experimentalPrefetch = false;"));
         assert!(!prod_js.contains("__SPOTAPPLE_ALLOW_BLANK__"));
-        let probe_js = render_observer_js(true);
+        assert!(!prod_js.contains("__SPOTAPPLE_EXPERIMENTAL_PREFETCH__"));
+        let probe_js = render_observer_js(true, true);
         assert!(probe_js.contains("const allowBlank = true;"));
+        assert!(probe_js.contains("const experimentalPrefetch = true;"));
     }
 
     #[test]
     fn observer_has_no_adblock_or_fetch_hook_and_uses_mediasession() {
-        let js = render_observer_js(false);
+        let js = render_observer_js(false, true);
         assert!(!js.contains("adblock"));
         assert!(!js.contains("window.fetch"));
         assert!(js.contains("setPositionState"));
         assert!(js.contains("navigator.mediaSession"));
+        assert!(js.contains("tracklist_after_current"));
+        assert!(js.contains("queue_panel"));
     }
 }

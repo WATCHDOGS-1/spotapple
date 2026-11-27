@@ -24,12 +24,27 @@ extern "C" {
     fn spotapple_osa_run_source(source_utf8: *const c_char, err_out: *mut *mut c_char) -> *mut c_char;
     fn spotapple_osa_cached(kind: i32, err_out: *mut *mut c_char) -> *mut c_char;
     fn spotapple_is_music_frontmost() -> bool;
+    fn spotapple_is_music_hidden() -> bool;
+    fn spotapple_frontmost_pid() -> i32;
+    fn spotapple_frontmost_bundle_id() -> *mut c_char;
     fn spotapple_ensure_music_unhidden();
     fn spotapple_free_cstr(p: *mut c_char);
 }
 
 pub fn is_music_frontmost() -> bool {
     unsafe { spotapple_is_music_frontmost() }
+}
+
+pub fn is_music_hidden() -> bool {
+    unsafe { spotapple_is_music_hidden() }
+}
+
+pub fn frontmost_pid() -> i32 {
+    unsafe { spotapple_frontmost_pid() }
+}
+
+pub fn frontmost_bundle_id() -> String {
+    take_cstr(unsafe { spotapple_frontmost_bundle_id() }).unwrap_or_default()
 }
 
 fn take_cstr(ptr: *mut c_char) -> Option<String> {
@@ -196,10 +211,12 @@ pub async fn play_library_track(persistent_id: &str) -> Result<(), String> {
     }
     let id_esc = escape_applescript_str(persistent_id);
     let script = format!(
-        r#"tell application "Music"
-    set t to first track of library playlist 1 whose persistent ID is "{id_esc}"
-    play t
-end tell"#
+        r#"with timeout of 3 seconds
+    tell application "Music"
+        set t to first track of library playlist 1 whose persistent ID is "{id_esc}"
+        play t
+    end tell
+end timeout"#
     );
     run_osa_source(script).await.map(|_| ())
 }
@@ -211,32 +228,67 @@ pub async fn play_temp_playlist_track(persistent_id: &str) -> Result<(), String>
     let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
     let id_esc = escape_applescript_str(persistent_id);
     let script = format!(
-        r#"tell application "Music"
-    set t to first track of user playlist "{pname}" whose persistent ID is "{id_esc}"
-    play t
-end tell"#
+        r#"with timeout of 3 seconds
+    tell application "Music"
+        set t to first track of user playlist "{pname}" whose persistent ID is "{id_esc}"
+        play t
+    end tell
+end timeout"#
     );
     run_osa_source(script).await.map(|_| ())
+}
+
+pub async fn verify_temp_playlist_track(persistent_id: &str) -> Result<bool, String> {
+    if !is_valid_persistent_id(persistent_id) {
+        return Ok(false);
+    }
+    let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
+    let id_esc = escape_applescript_str(persistent_id);
+    let script = format!(
+        r#"with timeout of 2 seconds
+    tell application "Music"
+        if not (exists user playlist "{pname}") then return "0"
+        if exists (some track of user playlist "{pname}" whose persistent ID is "{id_esc}") then
+            return "1"
+        end if
+        return "0"
+    end tell
+end timeout"#
+    );
+    Ok(run_osa_source(script).await? == "1")
+}
+
+pub async fn music_browser_window_count() -> Result<usize, String> {
+    let raw = run_osa_source(
+        r#"with timeout of 2 seconds
+    tell application "Music" to return (count of browser windows) as text
+end timeout"#
+            .to_string(),
+    )
+    .await?;
+    Ok(raw.trim().parse::<usize>().unwrap_or(0))
 }
 
 pub async fn find_temp_playlist_recent(expected_title: &str) -> Result<Option<(String, String)>, String> {
     let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
     let script = format!(
-        r#"tell application "Music"
-    if not (exists user playlist "{pname}") then return ""
-    set pl to user playlist "{pname}"
-    set n to count of tracks of pl
-    if n = 0 then return ""
-    set startIdx to n - 7
-    if startIdx < 1 then set startIdx to 1
-    set outRows to {{}}
-    repeat with i from n to startIdx by -1
-        set t to track i of pl
-        set end of outRows to ((persistent ID of t as text) & tab & (name of t as text))
-    end repeat
-    set AppleScript's text item delimiters to linefeed
-    return outRows as text
-end tell"#
+        r#"with timeout of 2 seconds
+    tell application "Music"
+        if not (exists user playlist "{pname}") then return ""
+        set pl to user playlist "{pname}"
+        set n to count of tracks of pl
+        if n = 0 then return ""
+        set startIdx to n - 7
+        if startIdx < 1 then set startIdx to 1
+        set outRows to {{}}
+        repeat with i from n to startIdx by -1
+            set t to track i of pl
+            set end of outRows to ((persistent ID of t as text) & tab & (name of t as text))
+        end repeat
+        set AppleScript's text item delimiters to linefeed
+        return outRows as text
+    end tell
+end timeout"#
     );
     let raw = run_osa_source(script).await?;
     if raw.is_empty() {
@@ -278,6 +330,31 @@ pub async fn open_catalog_url(music_url: &str) -> Result<(), String> {
     let script = format!(
         r#"tell application "Music"
     if (count of browser windows) is 0 then reopen
+    open location "{url_esc}"
+end tell"#
+    );
+    run_osa_source(script).await.map(|_| ())
+}
+
+/// Strictly non-activating, non-unhiding URL navigation for background staging only.
+/// Refuses to proceed if Music.app is frontmost, hidden (open location unhides it),
+/// or has 0 browser windows (avoids calling `reopen`).
+pub async fn open_catalog_url_background_safe(music_url: &str) -> Result<(), String> {
+    if !is_valid_apple_music_url(music_url) {
+        return Err(format!("Rejected non-Apple Music URL: {music_url}"));
+    }
+    if is_music_frontmost() {
+        return Err("Music.app is frontmost; skipping background navigation".to_string());
+    }
+    if is_music_hidden() {
+        return Err("Music.app is hidden; skipping background navigation to preserve hidden state".to_string());
+    }
+    if music_browser_window_count().await? == 0 {
+        return Err("Music.app has no browser windows; skipping reopen to avoid focus change".to_string());
+    }
+    let url_esc = escape_applescript_str(music_url);
+    let script = format!(
+        r#"tell application "Music"
     open location "{url_esc}"
 end tell"#
     );

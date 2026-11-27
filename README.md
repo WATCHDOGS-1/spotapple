@@ -134,4 +134,5 @@ Local files stored outside the repository:
 
 - [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha5.1`)
 - [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — OS/latency boundaries and local signing notes
+- [EXPERIMENTAL_PREFETCH.md](EXPERIMENTAL_PREFETCH.md) — Experimental rolling-prefetch, MusicKit/API bridge, and benchmark architecture (`--experimental-prefetch`)
 - [LICENSE](LICENSE) — MIT License

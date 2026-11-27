@@ -70,36 +70,44 @@ char *spotapple_osa_cached(int32_t kind, char **err_out) {
             switch (kind) {
                 case 1:
                     script = compile_cached(&g_script_pause,
-                        @"tell application \"Music\" to if player state is playing then pause");
+                        @"with timeout of 2 seconds\n"
+                        @"    tell application \"Music\" to if player state is playing then pause\n"
+                        @"end timeout");
                     break;
                 case 2:
                     script = compile_cached(&g_script_resume,
-                        @"tell application \"Music\" to if player state is not playing then play");
+                        @"with timeout of 2 seconds\n"
+                        @"    tell application \"Music\" to if player state is not playing then play\n"
+                        @"end timeout");
                     break;
                 case 3:
                     script = compile_cached(&g_script_next_play,
-                        @"tell application \"Music\"\n"
-                        @"    next track\n"
-                        @"    if player state is not playing then play\n"
-                        @"end tell");
+                        @"with timeout of 2 seconds\n"
+                        @"    tell application \"Music\"\n"
+                        @"        next track\n"
+                        @"        if player state is not playing then play\n"
+                        @"    end tell\n"
+                        @"end timeout");
                     break;
                 case 4:
                     script = compile_cached(&g_script_status,
-                        @"tell application \"Music\"\n"
-                        @"    set playerState to (player state as text)\n"
-                        @"    if playerState is \"stopped\" then\n"
-                        @"        return \"stopped\" & tab & \"\" & tab & \"0\"\n"
-                        @"    end if\n"
-                        @"    set trackName to \"\"\n"
-                        @"    try\n"
-                        @"        set trackName to (name of current track as text)\n"
-                        @"    end try\n"
-                        @"    set playerPos to 0\n"
-                        @"    try\n"
-                        @"        set playerPos to player position\n"
-                        @"    end try\n"
-                        @"    return playerState & tab & trackName & tab & (playerPos as text)\n"
-                        @"end tell");
+                        @"with timeout of 2 seconds\n"
+                        @"    tell application \"Music\"\n"
+                        @"        set playerState to (player state as text)\n"
+                        @"        if playerState is \"stopped\" then\n"
+                        @"            return \"stopped\" & tab & \"\" & tab & \"0\"\n"
+                        @"        end if\n"
+                        @"        set trackName to \"\"\n"
+                        @"        try\n"
+                        @"            set trackName to (name of current track as text)\n"
+                        @"        end try\n"
+                        @"        set playerPos to 0\n"
+                        @"        try\n"
+                        @"            set playerPos to player position\n"
+                        @"        end try\n"
+                        @"        return playerState & tab & trackName & tab & (playerPos as text)\n"
+                        @"    end tell\n"
+                        @"end timeout");
                     break;
                 default:
                     break;
@@ -129,6 +137,30 @@ bool spotapple_is_music_frontmost(void) {
             [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.Music"];
         NSRunningApplication *first = [apps firstObject];
         return first ? (bool)first.isActive : false;
+    }
+}
+
+bool spotapple_is_music_hidden(void) {
+    @autoreleasepool {
+        NSArray<NSRunningApplication *> *apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.Music"];
+        NSRunningApplication *first = [apps firstObject];
+        return first ? (bool)first.isHidden : false;
+    }
+}
+
+int32_t spotapple_frontmost_pid(void) {
+    @autoreleasepool {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        return front ? (int32_t)front.processIdentifier : -1;
+    }
+}
+
+char *spotapple_frontmost_bundle_id(void) {
+    @autoreleasepool {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        NSString *bid = front.bundleIdentifier ?: @"";
+        return strdup([bid UTF8String]);
     }
 }
 

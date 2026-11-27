@@ -654,10 +654,11 @@ pub enum CatalogPlayTrigger {
     QueuedPlayNext,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AxPlayError {
     NotTrusted,
     Cancelled,
+    FocusStolen,
     Other(String),
 }
 
@@ -666,6 +667,7 @@ impl std::fmt::Display for AxPlayError {
         match self {
             Self::NotTrusted => write!(f, "Accessibility permission not granted for SpotApple"),
             Self::Cancelled => write!(f, "Cancelled by newer track change"),
+            Self::FocusStolen => write!(f, "Aborted because Music.app became frontmost or unhidden"),
             Self::Other(s) => write!(f, "{s}"),
         }
     }
@@ -705,6 +707,8 @@ pub fn trigger_catalog_play_blocking(
         expected_duration_ms,
         music_already_active,
         false,
+        true,
+        false,
         active_gen,
         my_gen,
     )
@@ -723,17 +727,42 @@ pub fn stage_catalog_track_blocking(
         expected_duration_ms,
         false,
         true,
+        true,
+        false,
         stage_gen,
         my_gen,
     )
 }
 
+pub fn stage_catalog_track_background_only(
+    expected_title: &str,
+    expected_artist: &str,
+    expected_duration_ms: u64,
+    stage_gen: &AtomicU64,
+    my_gen: u64,
+) -> Result<CatalogPlayTrigger, AxPlayError> {
+    run_catalog_row_action(
+        expected_title,
+        expected_artist,
+        expected_duration_ms,
+        false,
+        true,
+        false,
+        true,
+        stage_gen,
+        my_gen,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_catalog_row_action(
     expected_title: &str,
     expected_artist: &str,
     expected_duration_ms: u64,
     music_already_active: bool,
     stage_only: bool,
+    allow_unhide: bool,
+    enforce_focus_guard: bool,
     cancel_gen: &AtomicU64,
     my_gen: u64,
 ) -> Result<CatalogPlayTrigger, AxPlayError> {
@@ -741,7 +770,12 @@ fn run_catalog_row_action(
         return Err(AxPlayError::NotTrusted);
     }
 
-    applescript::ensure_music_window_visible_background();
+    if enforce_focus_guard && (applescript::is_music_frontmost() || applescript::is_music_hidden()) {
+        return Err(AxPlayError::FocusStolen);
+    }
+    if allow_unhide {
+        applescript::ensure_music_window_visible_background();
+    }
 
     let pid = find_music_pid()
         .ok_or_else(|| AxPlayError::Other("Music.app process not found".to_string()))?;
@@ -757,6 +791,9 @@ fn run_catalog_row_action(
         if cancel_gen.load(Ordering::Acquire) != my_gen {
             return Err(AxPlayError::Cancelled);
         }
+        if enforce_focus_guard && applescript::is_music_frontmost() {
+            return Err(AxPlayError::FocusStolen);
+        }
 
         for win in collect_candidate_windows(app.as_ptr()) {
             if let Some(trigger) = try_trigger_in_window(
@@ -767,6 +804,7 @@ fn run_catalog_row_action(
                 expected_duration_ms,
                 music_already_active,
                 stage_only,
+                enforce_focus_guard,
                 cancel_gen,
                 my_gen,
             )? {
@@ -841,6 +879,7 @@ fn try_trigger_in_window(
     expected_duration_ms: u64,
     music_already_active: bool,
     stage_only: bool,
+    enforce_focus_guard: bool,
     active_gen: &AtomicU64,
     my_gen: u64,
 ) -> Result<Option<CatalogPlayTrigger>, AxPlayError> {
@@ -979,6 +1018,13 @@ fn try_trigger_in_window(
             }
             let _ = ax_perform(win, "AXCancel");
             return Err(AxPlayError::Cancelled);
+        }
+        if enforce_focus_guard && applescript::is_music_frontmost() {
+            if let Some(ref btn) = more_btn {
+                let _ = ax_perform(btn.as_ptr(), "AXCancel");
+            }
+            let _ = ax_perform(win, "AXCancel");
+            return Err(AxPlayError::FocusStolen);
         }
 
         let menus = find_open_menus(
