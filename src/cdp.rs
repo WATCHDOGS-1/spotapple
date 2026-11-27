@@ -95,14 +95,14 @@ const INJECTED_OBSERVER_JS: &str = r#"
     return null;
   }
 
-  function pushPrefetchItems(candidates, epoch) {
+  function pushPrefetchItems(candidates, epoch, forceEmit = false) {
     if (!candidates || !candidates.length) return;
     const batch = [];
     for (const item of candidates) {
       if (!item || !item.title) continue;
       const dedupKey =
         item.trackId || `${item.title.toLowerCase()}|${(item.artist || "").toLowerCase()}`;
-      if (!experimentalPrefetch) {
+      if (!experimentalPrefetch && !forceEmit) {
         if (seenPrefetchKeys.has(dedupKey)) continue;
         seenPrefetchKeys.add(dedupKey);
         if (seenPrefetchKeys.size > 2000) {
@@ -110,7 +110,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
         }
       }
       batch.push(item);
-      if (batch.length >= 24) break;
+      if (batch.length >= 32) break;
     }
     if (batch.length > 0 && typeof window.__spotapple_push === "function") {
       try {
@@ -224,7 +224,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
     return out;
   }
 
-  function collectAndSendPrefetch() {
+  function collectAndSendPrefetch(forceEmit = false) {
     try {
       if (!experimentalPrefetch) {
         const visibleEntries = [];
@@ -246,10 +246,10 @@ const INJECTED_OBSERVER_JS: &str = r#"
         );
         for (const row of structuredRows) {
           classifyAndPush(row, extractTrackFromRow(row));
-          if (visibleEntries.length + offscreenEntries.length >= 30) break;
+          if (visibleEntries.length + offscreenEntries.length >= 36) break;
         }
 
-        if (visibleEntries.length + offscreenEntries.length < 30) {
+        if (visibleEntries.length + offscreenEntries.length < 36) {
           const links = document.querySelectorAll('main a[href*="/track/"]');
           for (const link of links) {
             if (link.closest('[data-testid="now-playing-widget"]')) continue;
@@ -257,19 +257,20 @@ const INJECTED_OBSERVER_JS: &str = r#"
             if (container) {
               classifyAndPush(container, extractTrackFromRow(container));
             }
-            if (visibleEntries.length + offscreenEntries.length >= 30) break;
+            if (visibleEntries.length + offscreenEntries.length >= 36) break;
           }
         }
 
-        const ordered = visibleEntries.concat(offscreenEntries).slice(0, 24);
-        pushPrefetchItems(ordered, 0);
+        const ordered = visibleEntries.concat(offscreenEntries).slice(0, 32);
+        pushPrefetchItems(ordered, 0, forceEmit);
         return;
       }
 
-      // Experimental rolling detector:
+      // Experimental rolling detector (never stops scanning nearby tracks):
       // 1) Explicit Spotify Queue panel / /queue view (true Up Next)
       // 2) Rows immediately following the currently playing row in <main>
-      // 3) Visible-first fallback rows in <main>
+      // 3) Visible rows in viewport & rows just above the playing row
+      // 4) Remaining mounted offscreen rows
       const ordered = [];
       const seen = new Set();
       const pushUnique = (item, src) => {
@@ -284,7 +285,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
 
       for (const qItem of collectQueuePanelTracks()) {
         pushUnique(qItem, "queue_panel");
-        if (ordered.length >= 24) break;
+        if (ordered.length >= 32) break;
       }
 
       const mainScope = document.querySelector("main") || document.body;
@@ -305,25 +306,30 @@ const INJECTED_OBSERVER_JS: &str = r#"
       }
 
       if (activeIdx >= 0) {
-        for (let i = activeIdx + 1; i < parsedRows.length && ordered.length < 24; i++) {
+        // Immediate upcoming tracks after active song
+        for (let i = activeIdx + 1; i < parsedRows.length && ordered.length < 20; i++) {
           pushUnique(parsedRows[i].item, "tracklist_after_current");
+        }
+        // Nearby tracks just above active song (so clicking previous/nearby rows is instant)
+        for (let i = activeIdx - 1; i >= 0 && i >= activeIdx - 6 && ordered.length < 26; i--) {
+          pushUnique(parsedRows[i].item, "tracklist_nearby_above");
         }
       }
 
-      if (ordered.length < 16) {
+      if (ordered.length < 32) {
         const vh = window.innerHeight || 900;
         const visible = [];
         const offscreen = [];
         for (const { row, item } of parsedRows) {
           if (rowMatchesCurrent(row, item)) continue;
           const rect = row.getBoundingClientRect ? row.getBoundingClientRect() : null;
-          if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 240) {
+          if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 300) {
             visible.push(item);
           } else {
             offscreen.push(item);
           }
         }
-        if (visible.length + offscreen.length < 16) {
+        if (visible.length + offscreen.length < 20) {
           const links = mainScope.querySelectorAll('a[href*="/track/"]');
           for (const link of links) {
             if (link.closest('[data-testid="now-playing-widget"]')) continue;
@@ -331,16 +337,16 @@ const INJECTED_OBSERVER_JS: &str = r#"
             const item = container ? extractTrackFromRow(container) : null;
             if (!item) continue;
             const rect = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
-            if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 240) {
+            if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 300) {
               visible.push(item);
             } else {
               offscreen.push(item);
             }
-            if (visible.length + offscreen.length >= 24) break;
+            if (visible.length + offscreen.length >= 32) break;
           }
         }
         for (const item of visible.concat(offscreen)) {
-          if (ordered.length >= 24) break;
+          if (ordered.length >= 32) break;
           pushUnique(item, "viewport");
         }
       }
@@ -350,21 +356,21 @@ const INJECTED_OBSERVER_JS: &str = r#"
         (currentTrackSnapshot.trackId || currentTrackSnapshot.normTitle) +
         "|" +
         ordered
-          .slice(0, 12)
+          .slice(0, 16)
           .map((x) => x.trackId || normSimple(x.title))
           .join(",");
-      if (sig === lastWindowSig) return;
+      if (!forceEmit && sig === lastWindowSig) return;
       lastWindowSig = sig;
       queueEpoch += 1;
-      pushPrefetchItems(ordered, queueEpoch);
+      pushPrefetchItems(ordered, queueEpoch, forceEmit);
     } catch (_) {}
   }
 
-  function schedulePrefetch(delayMs = 100) {
+  function schedulePrefetch(delayMs = 100, forceEmit = false) {
     if (prefetchTimer) clearTimeout(prefetchTimer);
     prefetchTimer = setTimeout(() => {
       prefetchTimer = null;
-      collectAndSendPrefetch();
+      collectAndSendPrefetch(forceEmit);
     }, delayMs);
   }
 
@@ -613,7 +619,9 @@ const INJECTED_OBSERVER_JS: &str = r#"
     } catch (_) {}
 
     if (kind === "track_change") {
-      schedulePrefetch(100);
+      schedulePrefetch(80, true);
+      setTimeout(() => collectAndSendPrefetch(true), 450);
+      setTimeout(() => collectAndSendPrefetch(true), 1300);
     }
 
     if (isPlaying && !heartbeatTimer) {
@@ -834,8 +842,15 @@ const INJECTED_OBSERVER_JS: &str = r#"
     }
   }
 
+  document.addEventListener(
+    "scroll",
+    () => schedulePrefetch(150, false),
+    { passive: true, capture: true }
+  );
+
   ensureObserver();
   setInterval(ensureObserver, 750);
+  setInterval(() => collectAndSendPrefetch(true), 3000);
 })();
 "#;
 

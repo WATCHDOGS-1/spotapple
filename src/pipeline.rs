@@ -60,6 +60,7 @@ pub enum DiagnosticErrorKind {
     EntitlementMissing,
     NotFound,
     StalePersistentId,
+    DeferredMusicBusy,
     FocusStealDetected,
     AxUnavailable,
     Timeout,
@@ -243,7 +244,7 @@ pub fn is_valid_transition(from: TrackLifecycleState, to: TrackLifecycleState) -
             | (S::Staging, S::Ready | S::Failed | S::Unavailable | S::Cancelled)
             | (S::Ready, S::Playing | S::Failed | S::Cancelled | S::Unknown)
             | (S::Playing, S::Ready | S::Failed | S::Cancelled | S::Unknown)
-            | (S::Failed, S::Unknown | S::Resolving | S::Staging | S::Cancelled)
+            | (S::Failed, S::Unknown | S::Resolving | S::Resolved | S::Staging | S::Ready | S::Cancelled)
             | (S::Cancelled, S::Unknown | S::Resolving | S::Resolved | S::Ready)
     )
 }
@@ -285,6 +286,16 @@ impl TrackStateMachine {
             }
         }
         (canon, ta)
+    }
+
+    fn resume_target_state(entry: &TrackEntry) -> TrackLifecycleState {
+        if entry.ready_source.is_some() {
+            TrackLifecycleState::Ready
+        } else if entry.catalog_match.is_some() {
+            TrackLifecycleState::Resolved
+        } else {
+            TrackLifecycleState::Unknown
+        }
     }
 
     fn set_state(entry: &mut TrackEntry, next: TrackLifecycleState) -> bool {
@@ -348,13 +359,7 @@ impl TrackStateMachine {
                     }
                     TrackLifecycleState::Cancelled => {
                         existing.cancel_flag = Arc::new(AtomicBool::new(false));
-                        let target = if existing.ready_source.is_some() {
-                            TrackLifecycleState::Ready
-                        } else if existing.catalog_match.is_some() {
-                            TrackLifecycleState::Resolved
-                        } else {
-                            TrackLifecycleState::Unknown
-                        };
+                        let target = Self::resume_target_state(existing);
                         let _ = Self::set_state(existing, target);
                     }
                     TrackLifecycleState::Failed => {
@@ -362,7 +367,8 @@ impl TrackStateMachine {
                             && existing.next_retry_after.map_or(true, |t| now >= t)
                         {
                             existing.cancel_flag = Arc::new(AtomicBool::new(false));
-                            let _ = Self::set_state(existing, TrackLifecycleState::Unknown);
+                            let target = Self::resume_target_state(existing);
+                            let _ = Self::set_state(existing, target);
                         }
                     }
                     TrackLifecycleState::Unknown | TrackLifecycleState::Unavailable => {}
@@ -385,7 +391,7 @@ impl TrackStateMachine {
                         catalog_match: None,
                         ready_source: None,
                         retry_count: 0,
-                        max_retries: 2,
+                        max_retries: 5,
                         next_retry_after: None,
                         last_error: None,
                         resolve_ms: None,
@@ -470,18 +476,14 @@ impl TrackStateMachine {
             }
             if entry.state == TrackLifecycleState::Cancelled {
                 entry.cancel_flag = Arc::new(AtomicBool::new(false));
-                let next = if entry.ready_source.is_some() {
-                    TrackLifecycleState::Ready
-                } else if entry.catalog_match.is_some() {
-                    TrackLifecycleState::Resolved
-                } else {
-                    TrackLifecycleState::Unknown
-                };
+                let next = Self::resume_target_state(entry);
                 let _ = Self::set_state(entry, next);
-            } else if entry.state == TrackLifecycleState::Failed && entry.retry_count < entry.max_retries {
+            } else if entry.state == TrackLifecycleState::Failed {
                 entry.cancel_flag = Arc::new(AtomicBool::new(false));
+                entry.retry_count = 0;
                 entry.next_retry_after = None;
-                let _ = Self::set_state(entry, TrackLifecycleState::Unknown);
+                let next = Self::resume_target_state(entry);
+                let _ = Self::set_state(entry, next);
             }
         } else {
             self.entries.insert(
@@ -501,7 +503,7 @@ impl TrackStateMachine {
                     catalog_match: None,
                     ready_source: None,
                     retry_count: 0,
-                    max_retries: 2,
+                    max_retries: 5,
                     next_retry_after: None,
                     last_error: None,
                     resolve_ms: None,
@@ -692,12 +694,62 @@ impl TrackStateMachine {
         })
     }
 
+    pub fn next_resolve_wait(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.entries
+            .values()
+            .filter(|e| {
+                e.in_window
+                    && !e.cancel_flag.load(Ordering::Acquire)
+                    && e.state == TrackLifecycleState::Failed
+                    && e.catalog_match.is_none()
+                    && e.retry_count < e.max_retries
+            })
+            .filter_map(|e| e.next_retry_after)
+            .map(|t| t.saturating_duration_since(now))
+            .min()
+    }
+
+    pub fn next_stage_wait(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.entries
+            .values()
+            .filter(|e| {
+                e.in_window
+                    && !e.cancel_flag.load(Ordering::Acquire)
+                    && e.catalog_match.is_some()
+                    && e.state == TrackLifecycleState::Failed
+                    && e.retry_count < e.max_retries
+                    && e.last_error != Some(DiagnosticErrorKind::FocusStealDetected)
+            })
+            .filter_map(|e| e.next_retry_after)
+            .map(|t| t.saturating_duration_since(now))
+            .min()
+    }
+
+    /// Defers staging when Music.app is temporarily frontmost or hidden without burning retries or disabling AX fallback.
+    pub fn defer_stage(&mut self, key: &str, delay: Duration) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if entry.state == TrackLifecycleState::Cancelled {
+            return;
+        }
+        entry.last_error = Some(DiagnosticErrorKind::DeferredMusicBusy);
+        entry.next_retry_after = Some(Instant::now() + delay);
+        let _ = Self::set_state(entry, TrackLifecycleState::Failed);
+    }
+
     pub fn fail_stage(&mut self, key: &str, err: DiagnosticErrorKind) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
         if err == DiagnosticErrorKind::Cancelled {
             let _ = Self::set_state(entry, TrackLifecycleState::Cancelled);
+            return;
+        }
+        if err == DiagnosticErrorKind::DeferredMusicBusy {
+            self.defer_stage(key, Duration::from_millis(1200));
             return;
         }
         if err == DiagnosticErrorKind::FocusStealDetected {
@@ -709,7 +761,9 @@ impl TrackStateMachine {
         }
         entry.last_error = Some(err);
         entry.retry_count = entry.retry_count.saturating_add(1);
-        let backoff_ms = 1200u64.saturating_mul(1u64 << entry.retry_count.min(4));
+        let backoff_ms = 1000u64
+            .saturating_mul(1u64 << entry.retry_count.min(4))
+            .min(10_000);
         entry.next_retry_after = Some(Instant::now() + Duration::from_millis(backoff_ms));
         let _ = Self::set_state(entry, TrackLifecycleState::Failed);
     }
@@ -808,12 +862,21 @@ impl RollingPipeline {
                 if p_res.shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let task_opt = {
+                let (task_opt, retry_wait) = {
                     let mut sm = p_res.state_machine.lock().unwrap();
-                    sm.pop_next_resolve()
+                    let t = sm.pop_next_resolve();
+                    let w = if t.is_none() { sm.next_resolve_wait() } else { None };
+                    (t, w)
                 };
                 let Some(task) = task_opt else {
-                    p_res.work_notify.notified().await;
+                    let sleep_dur = retry_wait
+                        .unwrap_or_else(|| Duration::from_secs(5))
+                        .max(Duration::from_millis(40))
+                        .min(Duration::from_secs(5));
+                    tokio::select! {
+                        _ = p_res.work_notify.notified() => {}
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
                     continue;
                 };
                 let Ok(permit) = resolve_sem.clone().acquire_owned().await else {
@@ -834,12 +897,21 @@ impl RollingPipeline {
                 if p_stg.shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let task_opt = {
+                let (task_opt, retry_wait) = {
                     let mut sm = p_stg.state_machine.lock().unwrap();
-                    sm.pop_next_stage()
+                    let t = sm.pop_next_stage();
+                    let w = if t.is_none() { sm.next_stage_wait() } else { None };
+                    (t, w)
                 };
                 let Some(task) = task_opt else {
-                    p_stg.work_notify.notified().await;
+                    let sleep_dur = retry_wait
+                        .unwrap_or_else(|| Duration::from_secs(5))
+                        .max(Duration::from_millis(40))
+                        .min(Duration::from_secs(5));
+                    tokio::select! {
+                        _ = p_stg.work_notify.notified() => {}
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
                     continue;
                 };
                 p_stg.run_stage_task(task).await;
@@ -916,6 +988,10 @@ impl RollingPipeline {
                 "[PIPELINE] Epoch {epoch}: queued {queue_panel_count} tracks from Spotify Queue panel"
             ));
         }
+        self.work_notify.notify_waiters();
+    }
+
+    pub fn on_playback_started(&self) {
         self.work_notify.notify_waiters();
     }
 
@@ -1305,7 +1381,10 @@ impl RollingPipeline {
             return Err(DiagnosticErrorKind::Cancelled);
         }
         if applescript::is_music_frontmost() || applescript::is_music_hidden() {
-            return Err(DiagnosticErrorKind::FocusStealDetected);
+            return Err(DiagnosticErrorKind::DeferredMusicBusy);
+        }
+        if applescript::music_browser_window_count().await.unwrap_or(0) == 0 {
+            return Err(DiagnosticErrorKind::DeferredMusicBusy);
         }
 
         {
@@ -1320,7 +1399,7 @@ impl RollingPipeline {
             .await
             .is_err()
         {
-            return Err(DiagnosticErrorKind::AxUnavailable);
+            return Err(DiagnosticErrorKind::DeferredMusicBusy);
         }
 
         if applescript::is_music_frontmost()
@@ -1351,10 +1430,13 @@ impl RollingPipeline {
             Ok(Err(ax::AxPlayError::FocusStolen)) => {
                 return Err(DiagnosticErrorKind::FocusStealDetected);
             }
+            Ok(Err(ax::AxPlayError::DeferredBusy)) => {
+                return Err(DiagnosticErrorKind::DeferredMusicBusy);
+            }
             Ok(Err(ax::AxPlayError::Cancelled)) => {
                 return Err(DiagnosticErrorKind::Cancelled);
             }
-            _ => return Err(DiagnosticErrorKind::AxUnavailable),
+            _ => return Err(DiagnosticErrorKind::Timeout),
         }
 
         for step in 0..30 {
@@ -1513,11 +1595,12 @@ mod tests {
         ));
         assert!(sm.mark_playing(&key));
 
-        // Stale PID invalidation triggers bounded retries and stops after max_retries
-        assert!(sm.invalidate_stale_pid(&key));
-        assert!(sm.invalidate_stale_pid(&key));
+        // Stale PID invalidation triggers bounded retries and stops after max_retries (5)
+        for _ in 0..5 {
+            assert!(sm.invalidate_stale_pid(&key));
+        }
         assert!(!sm.invalidate_stale_pid(&key));
-        assert_eq!(sm.metrics.stale_pid_recoveries, 3);
+        assert_eq!(sm.metrics.stale_pid_recoveries, 6);
         assert_eq!(
             sm.get_entry(&key).unwrap().last_error,
             Some(DiagnosticErrorKind::StalePersistentId)
@@ -1549,6 +1632,12 @@ mod tests {
             20,
         );
         let _ = sm.pop_next_stage().expect("should pop for staging");
+        sm.fail_stage(&k2, DiagnosticErrorKind::DeferredMusicBusy);
+        assert!(!sm.ax_fallback_disabled);
+        assert!(sm.next_stage_wait().is_some());
+
+        sm.entries.get_mut(&k2).unwrap().next_retry_after = None;
+        let _ = sm.pop_next_stage().expect("deferred track should retry");
         sm.fail_stage(&k2, DiagnosticErrorKind::FocusStealDetected);
         assert!(sm.ax_fallback_disabled);
         assert_eq!(sm.metrics.focus_steal_aborts, 1);

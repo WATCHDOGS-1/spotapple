@@ -332,12 +332,19 @@ impl SyncEngine {
 
         {
             let lib_guard = self.library.read().await;
+            let sc_guard = self.session_cache.lock().await;
             for t in tracks {
                 if t.title.trim().is_empty() {
                     continue;
                 }
                 if lib_guard
                     .find_best_match(&t.title, &t.artist, t.album.as_deref(), t.duration_ms)
+                    .is_some()
+                {
+                    continue;
+                }
+                if sc_guard
+                    .lookup(t.track_id.as_deref(), None, &t.title)
                     .is_some()
                 {
                     continue;
@@ -351,7 +358,7 @@ impl SyncEngine {
                     });
                 if self.prefetched_keys.insert(key) {
                     pending.push(t);
-                } else if cached_rechecks < 6 {
+                } else if cached_rechecks < 16 {
                     // Already cached URL from an earlier scroll/search — still eligible for zzz pre-staging
                     cached_rechecks += 1;
                     pending.push(t);
@@ -1031,7 +1038,9 @@ async fn sync_new_track(
                 return;
             }
         }
-        Ok(Err(ax::AxPlayError::Cancelled)) | Ok(Err(ax::AxPlayError::FocusStolen)) => return,
+        Ok(Err(ax::AxPlayError::Cancelled))
+        | Ok(Err(ax::AxPlayError::DeferredBusy))
+        | Ok(Err(ax::AxPlayError::FocusStolen)) => return,
         Ok(Err(ax::AxPlayError::NotTrusted)) => {
             menubar::set_status(menubar::accessibility_needed_status(), true);
             log::error("[ERR] Accessibility permission not granted for SpotApple");
@@ -1141,6 +1150,7 @@ async fn sync_new_track_experimental(
                     score * 100.0,
                     total_ms
                 ));
+                pipeline.on_playback_started();
                 return;
             }
             Err(e) => {
@@ -1201,6 +1211,7 @@ async fn sync_new_track_experimental(
                     "[EXP-SYNC] {} — {} (READY hit, {:.0}ms)",
                     ev.title, ev.artist, total_ms
                 ));
+                pipeline.on_playback_started();
                 return;
             }
             Err(e) => {
@@ -1267,6 +1278,7 @@ async fn sync_new_track_experimental(
                 "[EXP-SYNC] {} — {} (deferred background READY, {:.0}ms)",
                 ev.title, ev.artist, total_ms
             ));
+            pipeline.on_playback_started();
             return;
         }
     }

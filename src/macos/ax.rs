@@ -658,6 +658,7 @@ pub enum CatalogPlayTrigger {
 pub enum AxPlayError {
     NotTrusted,
     Cancelled,
+    DeferredBusy,
     FocusStolen,
     Other(String),
 }
@@ -667,7 +668,8 @@ impl std::fmt::Display for AxPlayError {
         match self {
             Self::NotTrusted => write!(f, "Accessibility permission not granted for SpotApple"),
             Self::Cancelled => write!(f, "Cancelled by newer track change"),
-            Self::FocusStolen => write!(f, "Aborted because Music.app became frontmost or unhidden"),
+            Self::DeferredBusy => write!(f, "Deferred because Music.app is currently active or hidden"),
+            Self::FocusStolen => write!(f, "Aborted because Music.app activated during background staging"),
             Self::Other(s) => write!(f, "{s}"),
         }
     }
@@ -771,7 +773,7 @@ fn run_catalog_row_action(
     }
 
     if enforce_focus_guard && (applescript::is_music_frontmost() || applescript::is_music_hidden()) {
-        return Err(AxPlayError::FocusStolen);
+        return Err(AxPlayError::DeferredBusy);
     }
     if allow_unhide {
         applescript::ensure_music_window_visible_background();

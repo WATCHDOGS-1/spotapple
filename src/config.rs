@@ -67,7 +67,9 @@ impl Config {
         let mut keep_staged = env_bool("SPOTAPPLE_KEEP_STAGED").unwrap_or(false);
         let mut headless_probe = false;
 
-        let mut experimental_prefetch = env_bool("SPOTAPPLE_EXPERIMENTAL_PREFETCH").unwrap_or(false);
+        let mut experimental_prefetch = env_bool("SPOTAPPLE_EXPERIMENTAL_PREFETCH")
+            .or_else(|| env_bool("SPOTAPPLE_LEGACY").map(|b| !b))
+            .unwrap_or(true);
         let mut experimental_ax_fallback = env::var("SPOTAPPLE_EXPERIMENTAL_AX_FALLBACK")
             .ok()
             .and_then(|v| AxFallbackMode::parse(&v))
@@ -77,8 +79,8 @@ impl Config {
         let mut prefetch_window = env::var("SPOTAPPLE_PREFETCH_WINDOW")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(8)
-            .clamp(1, 24);
+            .unwrap_or(16)
+            .clamp(1, 32);
         let mut benchmark = false;
         let mut benchmark_json = false;
         let mut benchmark_live_catalog = false;
@@ -117,7 +119,7 @@ impl Config {
                     let parsed = val
                         .parse::<usize>()
                         .map_err(|_| format!("Invalid prefetch window: {val}"))?;
-                    prefetch_window = parsed.clamp(1, 24);
+                    prefetch_window = parsed.clamp(1, 32);
                 }
                 "--ax-fallback" => {
                     let val = args.next().ok_or("Missing value for --ax-fallback")?;
@@ -168,9 +170,9 @@ impl Config {
                            -c, --country <CODE>          Apple Music 2-letter storefront (auto-detected)\n  \
                            -d, --drift <SECS>            Seek/drift resync threshold in seconds (default: 1.6)\n  \
                            --keep-staged                 Keep zzzSpotAppleCache across restarts (zero-AX repeat plays)\n  \
-                           --experimental-prefetch       Enable rolling prefetch state machine & zero-AX transitions\n  \
-                           --legacy                      Force original sync engine behavior (default)\n  \
-                           --prefetch-window <N>         Rolling upcoming track window size 1..24 (default: 8)\n  \
+                           --experimental-prefetch       Enable rolling prefetch state machine & zero-AX transitions (default)\n  \
+                           --legacy                      Use original sync engine behavior\n  \
+                           --prefetch-window <N>         Rolling upcoming track window size 1..32 (default: 16)\n  \
                            --ax-fallback <auto|on|off>   Background-only AX staging fallback mode (default: auto)\n  \
                            --api-staging / --no-api-staging  Enable/disable Apple Music REST API staging (when Keychain tokens exist)\n  \
                            --musickit-catalog / --no-musickit-catalog  Enable/disable Swift MusicKit catalog search (requires entitlement)\n  \
