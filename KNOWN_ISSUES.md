@@ -1,6 +1,6 @@
 # Known Issues
 
-## Physical / OS Boundaries (`alpha5.1`)
+## Physical / OS Boundaries (`alpha6.0`)
 
 1. **`< 1 ms` Total Latency Is Physically Impossible Over Apple Events & HLS Streaming:**
    - Pre-staged `zzzSpotAppleCache` tracks and local Apple Music library tracks trigger `Music.app` playback in `~8–35ms` of AppleScript IPC, after which Apple `Music.app` takes its own network/codec startup time to decode lossless audio.

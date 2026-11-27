@@ -282,7 +282,7 @@ pub async fn run_benchmark_suite(cfg: &Config) -> Result<(), String> {
     if cfg.benchmark_live_catalog {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(4))
-            .user_agent("SpotApple-Benchmark/0.5.1")
+            .user_agent("SpotApple-Benchmark/0.6.0")
             .build()
             .map_err(|e| e.to_string())?;
         let fixtures = [

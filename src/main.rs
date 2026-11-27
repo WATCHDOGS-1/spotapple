@@ -138,7 +138,7 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
         has_user_token: false,
     });
     log::info(&format!(
-        "SpotApple v0.5.1 | storefront={} | mode={} | window={}",
+        "SpotApple v0.6.0 | storefront={} | mode={} | window={}",
         cfg.country,
         if cfg.experimental_prefetch {
             "experimental-rolling-prefetch"

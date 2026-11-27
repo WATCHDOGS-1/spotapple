@@ -1,5 +1,13 @@
 # Changelog
 
+## alpha6.0 (2026-11-28)
+
+- **Experimental Rolling-Prefetch & Background-Staging Pipeline (`--experimental-prefetch`):** Added a feature-gated `TrackStateMachine` (`UNKNOWN -> RESOLVING -> RESOLVED -> STAGING -> READY -> PLAYING`, plus `FAILED`, `CANCELLED`, `UNAVAILABLE`) and `RollingPipeline` background worker (`src/pipeline.rs`). Separates discovery/resolution/staging from playback transitions so normal track changes never run `open_catalog_url()` or Accessibility automation (`0` transition AX invocations).
+- **Queue-Aware Upcoming Track Detector (`src/cdp.rs`, `src/protocol.rs`):** Upgraded the Spotify Web observer to prioritize Spotify's Queue panel (`queue_panel`), then tracks immediately following the active row (`tracklist_after_current`), then viewport rows (`viewport`), emitting rolling `queueEpoch` updates whenever the lookahead window shifts.
+- **Native Swift MusicKit, Keychain & Apple Music API Bridge (`src/macos/musickit_bridge.swift`, `src/macos/musickit.rs`, `build.rs`):** Added a Swift interop layer that checks `com.apple.developer.musickit` entitlements at runtime (fast-skipping when unentitled without breaking zero-credential iTunes/storefront search), manages optional Apple Music Developer & User Tokens in macOS Keychain (`com.spotapple.app`), and supports optional Apple Music REST API playlist staging with async `Music.app` recognition polling.
+- **Focus-Preservation Guards & AppleEvent Timeout Hardening (`src/macos/applescript.m`, `src/macos/applescript.rs`, `src/macos/ax.rs`):** Added `with timeout of 2 seconds` (`3 seconds` for `play`) to prevent 120-second default AppleEvent stalls, removed redundant upfront `get_status()` IPC on non-initial experimental transitions, and enforced background-only AX guards that disable AX fallback if `Music.app` ever activates or unhides.
+- **Synthetic & Live-IPC Benchmark Suite (`src/benchmark.rs`):** Added `--benchmark`, `--benchmark-json`, and `--benchmark-live-catalog` to verify MusicKit capability behavior, lookup latencies, state machine invariants, AppleScript IPC timing, and zero focus stealing using synthetic fixtures only. See [EXPERIMENTAL_PREFETCH.md](EXPERIMENTAL_PREFETCH.md).
+
 ## alpha5.1 (2026-11-27)
 
 - **Removed Built-In Ad-Blocking (Legal Compliance):** Removed all CDP URL blocking (`Network.setBlockedURLs`, `Network.enable`, URL blocklists) and cosmetic ad-hiding CSS from `src/cdp.rs`; SpotApple now cleanly pauses `Music.app` during Spotify Free ads without altering network requests.
