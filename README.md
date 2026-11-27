@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.png" width="128" height="128" alt="SpotApple Logo" />
   <h1>SpotApple</h1>
-  <p><strong>UMMM I LIKE APPLE MUSIC AUDIO QUAL AND SPOTIFYS ALGO SO WHY DONT I COMBINED BOTH</strong></p>
+  <p><strong>UMMM I LIKE APPLE MUSIC's AUDIO QUALITY AND SPOTIFY's ALGO SO I WAS LIKE WHY DON'T I COMBINE BOTH</strong></p>
 </div>
 
 SpotApple (`v0.5.1` / `alpha5.1`) turns that exact thought into a fast native macOS menu bar app built in Rust and Objective-C/AppKit. It opens a muted Chrome `--app` window running `open.spotify.com` for Spotify's algorithm, search, and playlists, and mirrors playback live into Apple's native `Music.app` in lossless & Hi-Res audio.
