@@ -56,7 +56,7 @@ impl CatalogResolver {
             .pool_idle_timeout(Duration::from_secs(120))
             .tcp_nodelay(true)
             .timeout(Duration::from_secs(4))
-            .user_agent("SpotApple/0.6.0")
+            .user_agent("SpotApple/0.6.2")
             .build()
             .expect("HTTP client initialization failed");
 

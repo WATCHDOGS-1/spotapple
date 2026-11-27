@@ -1,7 +1,7 @@
 # SpotApple Experimental Rolling-Prefetch & Background-Staging Architecture
 
 > **Branch:** `experiment/rolling-prefetch-music-staging`  
-> **Status:** Enabled by default in `v0.6.0` (`alpha6.0`). Use `--legacy` (or `SPOTAPPLE_EXPERIMENTAL_PREFETCH=0` / `SPOTAPPLE_LEGACY=1`) to run the original sync implementation.
+> **Status:** Enabled by default in `v0.6.2` (`alpha6.2`). Use `--legacy` (or `SPOTAPPLE_EXPERIMENTAL_PREFETCH=0` / `SPOTAPPLE_LEGACY=1`) to run the original sync implementation.
 
 ---
 
@@ -70,7 +70,7 @@ spotapple --clear-apple-tokens
 
 ## 3. Feature Flags & CLI Options
 
-- `--experimental-prefetch` (`SPOTAPPLE_EXPERIMENTAL_PREFETCH=1`): Enable rolling prefetch pipeline & zero-AX transitions (default in `v0.6.0`).
+- `--experimental-prefetch` (`SPOTAPPLE_EXPERIMENTAL_PREFETCH=1`): Enable rolling prefetch pipeline & zero-AX transitions (default in `v0.6.2`).
 - `--legacy` (`SPOTAPPLE_LEGACY=1`): Force original `SyncEngine` behavior.
 - `--prefetch-window <N>` (`SPOTAPPLE_PREFETCH_WINDOW=N`, default `15`): Lookahead tracks kept active (`1..=15`, covering up to 10 songs after + 5 songs before the active track).
 - `--ax-fallback <auto|on|off>` (`SPOTAPPLE_EXPERIMENTAL_AX_FALLBACK`): Controls background-only AX staging fallback (`off` disables AX entirely).

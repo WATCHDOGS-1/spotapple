@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "spotapple"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "cc",
  "futures-util",

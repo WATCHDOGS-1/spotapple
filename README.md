@@ -4,13 +4,13 @@
   <p><strong>UMMM I LIKE APPLE MUSIC's AUDIO QUALITY AND SPOTIFY's ALGO SO I WAS LIKE WHY DON'T I COMBINE BOTH</strong></p>
 </div>
 
-SpotApple (`v0.6.0` / `alpha6.0`) turns that exact thought into a fast native macOS menu bar app built in Rust, Objective-C/AppKit, and Swift. It opens a muted Chrome `--app` window running `open.spotify.com` for Spotify's algorithm, search, and playlists, and mirrors playback live into Apple's native `Music.app` in lossless & Hi-Res audio.
+SpotApple (`v0.6.2` / `alpha6.2`) turns that exact thought into a fast native macOS menu bar app built in Rust, Objective-C/AppKit, and Swift. It opens a muted Chrome `--app` window running `open.spotify.com` for Spotify's algorithm, search, and playlists, and mirrors playback live into Apple's native `Music.app` in lossless & Hi-Res audio.
 
 ---
 
 ## Platform Support & Roadmap
 
-- **macOS (`macOS 13.0+`):** Available now (`v0.6.0` / `alpha6.0`).
+- **macOS (`macOS 13.0+`):** Available now (`v0.6.2` / `alpha6.2`).
 - **Windows (`Windows 10 / 11`):** **Coming soon** — a native Windows edition is on the roadmap and will drop soon, bringing the same muted Spotify Web controller synced directly to the native Apple Music app on Windows.
 
 ---
@@ -28,7 +28,7 @@ Before using SpotApple for daily listening, **transfer your existing playlists f
 
 - **Native Apple Music Playback (`Music.app`):** Streams matching songs in lossless/Hi-Res directly from your Apple Music library or the Apple Music catalog.
 - **Persistent Local Code Signing (`v0.5.x`):** `build_app.sh` automatically creates and reuses a local `SpotApple Local Signing` certificate in your Login Keychain (`identifier "com.spotapple.app" and certificate leaf = ...`) instead of ephemeral ad-hoc `CDHash`es—so Accessibility & Automation permissions survive future rebuilds without re-adding the app.
-- **Rolling-Prefetch & Background-Staging Mode (`v0.6.0`, `--experimental-prefetch`):** Feature-gated rolling lookahead (`queue_panel` -> `tracklist_after_current` -> `viewport`), explicit track lifecycle state machine, Swift `MusicKit` / Keychain / Apple Music API bridge, zero-AX playback transitions, focus-guarded background staging, and `--benchmark` verification suite. See [EXPERIMENTAL_PREFETCH.md](EXPERIMENTAL_PREFETCH.md).
+- **Rolling-Prefetch & Background-Staging Mode (`v0.6.2`, `--experimental-prefetch`):** Feature-gated rolling lookahead (strictly up to 5 tracks before + 10 after), explicit track lifecycle state machine, Swift `MusicKit` / Keychain / Apple Music API bridge, zero-AX playback transitions, duplicate-sheet prevention, focus-guarded background staging, and `--benchmark` verification suite. See [EXPERIMENTAL_PREFETCH.md](EXPERIMENTAL_PREFETCH.md).
 - **Standard-API-First Spotify Sync (`v0.5.1+`):** Observes playback primarily through W3C web standards (`navigator.mediaSession.metadata`, `playbackState`, `setPositionState`, `HTMLMediaElement`, and `document.title`) with semantic link/slider fallbacks (`a[href*="/track/"]`, `[role="slider"]`)—no `window.fetch` monkey-patching and no CDP network blocking.
 - **Hardened `Music.app` Accessibility Engine (`v0.5.x`):** Prioritizes locale-independent `AXIdentifier`s (`trackTable`, `actionButton`, `favoriteBtn`, `secondaryLine`, `play`), multi-container (`AXTable` / `AXList` / `AXScrollArea` / `AXRows`) traversal, disc-divider filtering for singles, duration disambiguation, `AXShowMenu` / `AXConfirm` fallback, and recursive `Add to Playlist` submenu expansion.
 - **Live Library Refresh & `--keep-staged` Mode (`v0.5.x`):** Includes a **Refresh Apple Music Library** menu bar action to pick up newly added Apple Music tracks immediately without restarting, throttled prefetch concurrency with `music.apple.com` storefront fallback on iTunes HTTP 403, and optional `--keep-staged` (`SPOTAPPLE_KEEP_STAGED=1`) to reuse `zzzSpotAppleCache` across restarts with zero Accessibility UI clicks.
@@ -133,7 +133,7 @@ Local files stored outside the repository:
 
 ## Documentation
 
-- [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha6.0`)
+- [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha6.2`)
 - [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — OS/latency boundaries and local signing notes
 - [EXPERIMENTAL_PREFETCH.md](EXPERIMENTAL_PREFETCH.md) — Experimental rolling-prefetch, MusicKit/API bridge, and benchmark architecture (`--experimental-prefetch`)
 - [LICENSE](LICENSE) — MIT License
