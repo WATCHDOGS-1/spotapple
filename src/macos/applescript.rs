@@ -1,4 +1,4 @@
-use crate::normalize::normalize_title;
+use crate::normalize::{normalize_title, score_candidate};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use tokio::process::Command;
@@ -269,7 +269,16 @@ end timeout"#
     Ok(raw.trim().parse::<usize>().unwrap_or(0))
 }
 
-pub async fn find_temp_playlist_recent(expected_title: &str) -> Result<Option<(String, String)>, String> {
+#[derive(Debug, Clone)]
+pub struct TempPlaylistTrack {
+    pub persistent_id: String,
+    pub name: String,
+    pub artist: String,
+    pub duration_ms: u64,
+}
+
+/// Fetches all tracks currently in `zzzSpotAppleCache` with metadata in a single AppleScript call.
+pub async fn load_temp_playlist_tracks_detailed() -> Result<Vec<TempPlaylistTrack>, String> {
     let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
     let script = format!(
         r#"with timeout of 2 seconds
@@ -278,12 +287,18 @@ pub async fn find_temp_playlist_recent(expected_title: &str) -> Result<Option<(S
         set pl to user playlist "{pname}"
         set n to count of tracks of pl
         if n = 0 then return ""
-        set startIdx to n - 7
-        if startIdx < 1 then set startIdx to 1
         set outRows to {{}}
-        repeat with i from n to startIdx by -1
+        repeat with i from n to 1 by -1
             set t to track i of pl
-            set end of outRows to ((persistent ID of t as text) & tab & (name of t as text))
+            set tArtist to ""
+            try
+                set tArtist to (artist of t as text)
+            end try
+            set tDur to 0
+            try
+                set tDur to duration of t
+            end try
+            set end of outRows to ((persistent ID of t as text) & tab & (name of t as text) & tab & tArtist & tab & (tDur as text))
         end repeat
         set AppleScript's text item delimiters to linefeed
         return outRows as text
@@ -292,25 +307,82 @@ end timeout"#
     );
     let raw = run_osa_source(script).await?;
     if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(4, '\t');
+        let pid = parts.next().unwrap_or("").trim().to_string();
+        let name = parts.next().unwrap_or("").trim().to_string();
+        let artist = parts.next().unwrap_or("").trim().to_string();
+        let dur_secs = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let duration_ms = if dur_secs.is_finite() && dur_secs > 0.0 {
+            (dur_secs * 1000.0).round() as u64
+        } else {
+            0
+        };
+        if is_valid_persistent_id(&pid) && !name.is_empty() {
+            rows.push(TempPlaylistTrack {
+                persistent_id: pid,
+                name,
+                artist,
+                duration_ms,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Scans all tracks in `zzzSpotAppleCache` and returns a matching `(persistent_id, name)` if present.
+pub async fn find_temp_playlist_match(
+    expected_title: &str,
+    expected_artist: &str,
+    expected_duration_ms: u64,
+) -> Result<Option<(String, String)>, String> {
+    let rows = load_temp_playlist_tracks_detailed().await?;
+    if rows.is_empty() {
         return Ok(None);
     }
 
     let expected_norm = normalize_title(expected_title);
-    for line in raw.lines() {
-        let Some((pid, name)) = line.split_once('\t') else {
+    let mut best: Option<(String, String, f64)> = None;
+
+    for row in rows {
+        let score = score_candidate(
+            expected_title,
+            expected_artist,
+            None,
+            expected_duration_ms,
+            &row.name,
+            &row.artist,
+            None,
+            row.duration_ms,
+        );
+        if score >= 0.78 && best.as_ref().map_or(true, |b| score > b.2) {
+            best = Some((row.persistent_id.clone(), row.name.clone(), score));
             continue;
-        };
-        let norm_name = normalize_title(name);
-        if !expected_norm.is_empty()
-            && !norm_name.is_empty()
-            && (norm_name == expected_norm
-                || norm_name.contains(&expected_norm)
-                || expected_norm.contains(&norm_name))
-        {
-            return Ok(Some((pid.trim().to_string(), name.trim().to_string())));
+        }
+        if best.is_none() && expected_artist.trim().is_empty() {
+            let norm_name = normalize_title(&row.name);
+            if !expected_norm.is_empty()
+                && !norm_name.is_empty()
+                && (norm_name == expected_norm
+                    || norm_name.contains(&expected_norm)
+                    || expected_norm.contains(&norm_name))
+            {
+                best = Some((row.persistent_id, row.name, 0.78));
+            }
         }
     }
-    Ok(None)
+
+    Ok(best.map(|(pid, name, _)| (pid, name)))
+}
+
+pub async fn find_temp_playlist_recent(expected_title: &str) -> Result<Option<(String, String)>, String> {
+    find_temp_playlist_match(expected_title, "", 0).await
 }
 
 pub async fn find_and_play_temp_playlist_recent(expected_title: &str) -> Result<Option<(String, String)>, String> {

@@ -872,6 +872,69 @@ fn find_open_menus(
     menus
 }
 
+fn collect_sheet_text(el: AXUIElementRef, out: &mut Vec<String>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    for attr in ["AXValue", "AXTitle", "AXDescription"] {
+        if let Some(s) = ax_attr_string(el, attr) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    for child in ax_children(el) {
+        collect_sheet_text(child.as_ptr(), out, depth + 1);
+    }
+}
+
+fn is_duplicate_prompt_text(texts: &[String]) -> bool {
+    texts.iter().any(|t| {
+        t.contains("duplicate")
+            || t.contains("already in the playlist")
+            || t.contains("skip them")
+    })
+}
+
+/// Dismisses Music.app's "There are duplicates being added to the playlist" modal sheet via Skip/Cancel.
+fn dismiss_duplicate_playlist_sheet(win: AXUIElementRef) -> bool {
+    let mut candidates = ax_attr_array(win, "AXSheets");
+    for ch in ax_children(win) {
+        if matches!(ax_role(ch.as_ptr()).as_deref(), Some("AXSheet" | "AXDialog")) {
+            candidates.push(ch);
+        }
+    }
+    for sheet in candidates {
+        let mut texts = Vec::new();
+        collect_sheet_text(sheet.as_ptr(), &mut texts, 0);
+        if !is_duplicate_prompt_text(&texts) {
+            continue;
+        }
+        let mut buttons = Vec::new();
+        find_all_by_role_bounded(sheet.as_ptr(), "AXButton", &mut buttons, 0, 5);
+        let mut skip_btn: Option<CfRef> = None;
+        let mut cancel_btn: Option<CfRef> = None;
+        for btn in buttons {
+            let title = ax_title(btn.as_ptr()).unwrap_or_default().trim().to_ascii_lowercase();
+            let desc = ax_desc(btn.as_ptr()).unwrap_or_default().trim().to_ascii_lowercase();
+            if title == "skip" || desc == "skip" {
+                skip_btn = Some(btn);
+                break;
+            }
+            if (title == "cancel" || desc == "cancel") && cancel_btn.is_none() {
+                cancel_btn = Some(btn);
+            }
+        }
+        if let Some(btn) = skip_btn.or(cancel_btn) {
+            unsafe { AXUIElementSetMessagingTimeout(btn.as_ptr(), 0.2) };
+            let _ = ax_perform(btn.as_ptr(), "AXPress");
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_trigger_in_window(
     app: AXUIElementRef,
@@ -885,6 +948,7 @@ fn try_trigger_in_window(
     active_gen: &AtomicU64,
     my_gen: u64,
 ) -> Result<Option<CatalogPlayTrigger>, AxPlayError> {
+    let _ = dismiss_duplicate_playlist_sheet(win);
     let Some(table) = find_track_container_fast(win) else {
         return Ok(None);
     };
@@ -1048,6 +1112,8 @@ fn try_trigger_in_window(
                     MenuItemKind::AddToTempPlaylist => {
                         unsafe { AXUIElementSetMessagingTimeout(item.as_ptr(), 0.25) };
                         if ax_perform(item.as_ptr(), "AXPress") == 0 {
+                            std::thread::sleep(Duration::from_millis(90));
+                            let _ = dismiss_duplicate_playlist_sheet(win);
                             return Ok(Some(CatalogPlayTrigger::AddedToTempPlaylist));
                         }
                     }
@@ -1178,5 +1244,13 @@ mod tests {
             classify_menu_item("Play Next", None, TEMP_PLAYLIST_NAME),
             MenuItemKind::PlayNext
         );
+    }
+
+    #[test]
+    fn detects_duplicate_playlist_prompt_text() {
+        assert!(is_duplicate_prompt_text(&[
+            "there are duplicates being added to the playlist. would you like to add the duplicates or skip them?".to_string()
+        ]));
+        assert!(!is_duplicate_prompt_text(&["normal album page".to_string()]));
     }
 }

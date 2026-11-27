@@ -116,6 +116,8 @@ pub struct ResolveTask {
 pub struct StageTask {
     pub key: String,
     pub track_id: Option<String>,
+    pub sp_title: String,
+    pub sp_artist: String,
     pub catalog_match: CatalogMatch,
     pub cancel_flag: Arc<AtomicBool>,
 }
@@ -253,6 +255,7 @@ pub fn is_valid_transition(from: TrackLifecycleState, to: TrackLifecycleState) -
 pub struct TrackStateMachine {
     entries: HashMap<String, TrackEntry>,
     ta_aliases: HashMap<String, String>,
+    attempted_catalog_adds: std::collections::HashSet<u64>,
     active_key: Option<String>,
     current_epoch: u64,
     pub metrics: PipelineMetrics,
@@ -265,6 +268,7 @@ impl Default for TrackStateMachine {
         Self {
             entries: HashMap::new(),
             ta_aliases: HashMap::new(),
+            attempted_catalog_adds: std::collections::HashSet::new(),
             active_key: None,
             current_epoch: 0,
             metrics: PipelineMetrics::default(),
@@ -689,6 +693,8 @@ impl TrackStateMachine {
         Some(StageTask {
             key: entry.key.clone(),
             track_id: entry.track_id.clone(),
+            sp_title: entry.title.clone(),
+            sp_artist: entry.artist.clone(),
             catalog_match: cat,
             cancel_flag: Arc::clone(&entry.cancel_flag),
         })
@@ -1208,6 +1214,7 @@ impl RollingPipeline {
                 Some(task.catalog_match.track_id),
                 &task.catalog_match.track_name,
             )
+            .or_else(|| sc.lookup(task.track_id.as_deref(), Some(task.catalog_match.track_id), &task.sp_title))
         };
         if let Some(pid) = existing_pid {
             if applescript::verify_temp_playlist_track(&pid).await.unwrap_or(false) {
@@ -1226,6 +1233,43 @@ impl RollingPipeline {
             }
             let mut sc = self.session_cache.lock().await;
             sc.invalidate_pid(&pid, &self.temp_pids_path);
+        }
+
+        // 1b. Scan ALL tracks in zzzSpotAppleCache BEFORE adding, so we never re-add an existing track
+        // and trigger Music.app's "duplicates being added to the playlist" modal dialog.
+        if let Some(found_pid) = find_existing_temp_playlist_pid(&task).await {
+            let mut sc = self.session_cache.lock().await;
+            sc.insert(
+                task.track_id.as_deref(),
+                task.catalog_match.track_id,
+                &task.catalog_match.track_name,
+                found_pid.clone(),
+                &self.temp_pids_path,
+            );
+            let mut sm = self.state_machine.lock().unwrap();
+            sm.mark_ready(
+                &task.key,
+                ReadySource::StagedPlaylist {
+                    persistent_id: found_pid,
+                    catalog_id: Some(task.catalog_match.track_id),
+                    via_api: false,
+                },
+                Some(start.elapsed().as_millis() as u64),
+            );
+            self.ready_notify.notify_waiters();
+            return;
+        }
+
+        // Never re-click "Add to Playlist -> zzzSpotAppleCache" for a catalog ID we already added once.
+        let already_clicked_add = {
+            let sm = self.state_machine.lock().unwrap();
+            sm.attempted_catalog_adds.contains(&task.catalog_match.track_id)
+        };
+        if already_clicked_add {
+            let mut sm = self.state_machine.lock().unwrap();
+            sm.fail_stage(&task.key, DiagnosticErrorKind::Timeout);
+            self.ready_notify.notify_waiters();
+            return;
         }
 
         // 2. Preferred path: Apple Music REST API playlist insertion + async Music.app recognition polling
@@ -1426,7 +1470,10 @@ impl RollingPipeline {
         }
 
         match ax_res {
-            Ok(Ok(ax::CatalogPlayTrigger::AddedToTempPlaylist)) => {}
+            Ok(Ok(ax::CatalogPlayTrigger::AddedToTempPlaylist)) => {
+                let mut sm = self.state_machine.lock().unwrap();
+                sm.attempted_catalog_adds.insert(task.catalog_match.track_id);
+            }
             Ok(Err(ax::AxPlayError::FocusStolen)) => {
                 return Err(DiagnosticErrorKind::FocusStealDetected);
             }
@@ -1439,23 +1486,39 @@ impl RollingPipeline {
             _ => return Err(DiagnosticErrorKind::Timeout),
         }
 
-        for step in 0..30 {
+        for step in 0..45 {
             if task.cancel_flag.load(Ordering::Acquire)
                 || self.stage_gen.load(Ordering::Acquire) != my_sgen
             {
                 return Err(DiagnosticErrorKind::Cancelled);
             }
-            if let Ok(Some((pid, _))) =
-                applescript::find_temp_playlist_recent(&task.catalog_match.track_name).await
-            {
+            if let Some(pid) = find_existing_temp_playlist_pid(task).await {
                 return Ok(pid);
             }
-            let wait_ms = if step < 6 { 25 } else { 55 };
+            let wait_ms = if step < 8 { 40 } else { 75 };
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
 
         Err(DiagnosticErrorKind::Timeout)
     }
+}
+
+async fn find_existing_temp_playlist_pid(task: &StageTask) -> Option<String> {
+    if let Ok(Some((pid, _))) = applescript::find_temp_playlist_match(
+        &task.catalog_match.track_name,
+        &task.catalog_match.artist_name,
+        task.catalog_match.duration_ms,
+    )
+    .await
+    {
+        return Some(pid);
+    }
+    if let Ok(Some((pid, _))) =
+        applescript::find_temp_playlist_match(&task.sp_title, &task.sp_artist, 0).await
+    {
+        return Some(pid);
+    }
+    None
 }
 
 fn map_swift_err(e: SwiftApiError) -> DiagnosticErrorKind {

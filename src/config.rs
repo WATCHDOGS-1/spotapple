@@ -79,8 +79,8 @@ impl Config {
         let mut prefetch_window = env::var("SPOTAPPLE_PREFETCH_WINDOW")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(16)
-            .clamp(1, 32);
+            .unwrap_or(15)
+            .clamp(1, 15);
         let mut benchmark = false;
         let mut benchmark_json = false;
         let mut benchmark_live_catalog = false;
@@ -119,7 +119,7 @@ impl Config {
                     let parsed = val
                         .parse::<usize>()
                         .map_err(|_| format!("Invalid prefetch window: {val}"))?;
-                    prefetch_window = parsed.clamp(1, 32);
+                    prefetch_window = parsed.clamp(1, 15);
                 }
                 "--ax-fallback" => {
                     let val = args.next().ok_or("Missing value for --ax-fallback")?;
@@ -172,7 +172,7 @@ impl Config {
                            --keep-staged                 Keep zzzSpotAppleCache across restarts (zero-AX repeat plays)\n  \
                            --experimental-prefetch       Enable rolling prefetch state machine & zero-AX transitions (default)\n  \
                            --legacy                      Use original sync engine behavior\n  \
-                           --prefetch-window <N>         Rolling upcoming track window size 1..32 (default: 16)\n  \
+                           --prefetch-window <N>         Rolling upcoming track window size 1..15 (default: 15 = 10 after + 5 before)\n  \
                            --ax-fallback <auto|on|off>   Background-only AX staging fallback mode (default: auto)\n  \
                            --api-staging / --no-api-staging  Enable/disable Apple Music REST API staging (when Keychain tokens exist)\n  \
                            --musickit-catalog / --no-musickit-catalog  Enable/disable Swift MusicKit catalog search (requires entitlement)\n  \
@@ -249,7 +249,7 @@ impl Config {
             experimental_ax_fallback: AxFallbackMode::Auto,
             experimental_api_staging: true,
             experimental_musickit: true,
-            prefetch_window: 8,
+            prefetch_window: 15,
             benchmark: false,
             benchmark_json: false,
             benchmark_live_catalog: false,

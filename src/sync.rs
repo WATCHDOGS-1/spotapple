@@ -358,12 +358,12 @@ impl SyncEngine {
                     });
                 if self.prefetched_keys.insert(key) {
                     pending.push(t);
-                } else if cached_rechecks < 16 {
+                } else if cached_rechecks < 15 {
                     // Already cached URL from an earlier scroll/search — still eligible for zzz pre-staging
                     cached_rechecks += 1;
                     pending.push(t);
                 }
-                if pending.len() >= 16 {
+                if pending.len() >= 15 {
                     break;
                 }
             }
@@ -713,6 +713,24 @@ async fn stage_one_track(
         return false;
     }
 
+    if let Ok(Some((pid, _))) = applescript::find_temp_playlist_match(
+        &cat_match.track_name,
+        &cat_match.artist_name,
+        cat_match.duration_ms,
+    )
+    .await
+    {
+        let mut sc = session_cache.lock().await;
+        sc.insert(
+            sp_track_id,
+            cat_match.track_id,
+            &cat_match.track_name,
+            pid,
+            temp_pids_path,
+        );
+        return true;
+    }
+
     if applescript::open_catalog_url(&cat_match.music_url).await.is_err() {
         return false;
     }
@@ -740,8 +758,12 @@ async fn stage_one_track(
         if stage_gen.load(Ordering::Acquire) != my_sgen {
             return false;
         }
-        if let Ok(Some((pid, _name))) =
-            applescript::find_temp_playlist_recent(&cat_match.track_name).await
+        if let Ok(Some((pid, _name))) = applescript::find_temp_playlist_match(
+            &cat_match.track_name,
+            &cat_match.artist_name,
+            cat_match.duration_ms,
+        )
+        .await
         {
             let mut sc = session_cache.lock().await;
             sc.insert(

@@ -72,7 +72,7 @@ spotapple --clear-apple-tokens
 
 - `--experimental-prefetch` (`SPOTAPPLE_EXPERIMENTAL_PREFETCH=1`): Enable rolling prefetch pipeline & zero-AX transitions (default in `v0.6.0`).
 - `--legacy` (`SPOTAPPLE_LEGACY=1`): Force original `SyncEngine` behavior.
-- `--prefetch-window <N>` (`SPOTAPPLE_PREFETCH_WINDOW=N`, default `16`): Lookahead tracks kept active (`1..=32`).
+- `--prefetch-window <N>` (`SPOTAPPLE_PREFETCH_WINDOW=N`, default `15`): Lookahead tracks kept active (`1..=15`, covering up to 10 songs after + 5 songs before the active track).
 - `--ax-fallback <auto|on|off>` (`SPOTAPPLE_EXPERIMENTAL_AX_FALLBACK`): Controls background-only AX staging fallback (`off` disables AX entirely).
 - `--api-staging` / `--no-api-staging`: Toggle Apple Music REST API staging when Keychain tokens are present.
 - `--musickit-catalog` / `--no-musickit-catalog`: Toggle Swift `MusicKit` catalog search when entitled.

@@ -110,7 +110,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
         }
       }
       batch.push(item);
-      if (batch.length >= 32) break;
+      if (batch.length >= 15) break;
     }
     if (batch.length > 0 && typeof window.__spotapple_push === "function") {
       try {
@@ -261,31 +261,35 @@ const INJECTED_OBSERVER_JS: &str = r#"
           }
         }
 
-        const ordered = visibleEntries.concat(offscreenEntries).slice(0, 32);
+        const ordered = visibleEntries.concat(offscreenEntries).slice(0, 15);
         pushPrefetchItems(ordered, 0, forceEmit);
         return;
       }
 
-      // Experimental rolling detector (never stops scanning nearby tracks):
-      // 1) Explicit Spotify Queue panel / /queue view (true Up Next)
-      // 2) Rows immediately following the currently playing row in <main>
-      // 3) Visible rows in viewport & rows just above the playing row
-      // 4) Remaining mounted offscreen rows
+      // Experimental rolling detector (strictly bounded: max 10 songs after + max 5 songs before):
+      // 1) Explicit Spotify Queue panel / /queue view (up to 10 ahead)
+      // 2) Rows after playing song (up to 10 total ahead) + up to 5 rows immediately before playing song
+      // 3) Fallback if active track isn't in <main>: up to 10 visible viewport rows
       const ordered = [];
       const seen = new Set();
+      let afterCount = 0;
+      let beforeCount = 0;
       const pushUnique = (item, src) => {
-        if (!item) return;
+        if (!item) return false;
         const k = item.trackId || `${normSimple(item.title)}|${normSimple(item.artist)}`;
-        if (seen.has(k)) return;
+        if (seen.has(k)) return false;
         seen.add(k);
         item.source = item.source || src;
         item.queuePosition = ordered.length;
         ordered.push(item);
+        return true;
       };
 
       for (const qItem of collectQueuePanelTracks()) {
-        pushUnique(qItem, "queue_panel");
-        if (ordered.length >= 32) break;
+        if (afterCount >= 10) break;
+        if (pushUnique(qItem, "queue_panel")) {
+          afterCount += 1;
+        }
       }
 
       const mainScope = document.querySelector("main") || document.body;
@@ -306,30 +310,31 @@ const INJECTED_OBSERVER_JS: &str = r#"
       }
 
       if (activeIdx >= 0) {
-        // Immediate upcoming tracks after active song
-        for (let i = activeIdx + 1; i < parsedRows.length && ordered.length < 20; i++) {
-          pushUnique(parsedRows[i].item, "tracklist_after_current");
+        // Strictly up to 10 songs AFTER the current playing track
+        for (let i = activeIdx + 1; i < parsedRows.length && afterCount < 10; i++) {
+          if (pushUnique(parsedRows[i].item, "tracklist_after_current")) {
+            afterCount += 1;
+          }
         }
-        // Nearby tracks just above active song (so clicking previous/nearby rows is instant)
-        for (let i = activeIdx - 1; i >= 0 && i >= activeIdx - 6 && ordered.length < 26; i--) {
-          pushUnique(parsedRows[i].item, "tracklist_nearby_above");
+        // Strictly up to 5 songs BEFORE the current playing track
+        for (let i = activeIdx - 1; i >= 0 && beforeCount < 5; i--) {
+          if (pushUnique(parsedRows[i].item, "tracklist_nearby_above")) {
+            beforeCount += 1;
+          }
         }
-      }
-
-      if (ordered.length < 32) {
+      } else if (afterCount < 10) {
+        // Fallback when current playing track is not in the currently viewed page: up to 10 visible tracks
         const vh = window.innerHeight || 900;
         const visible = [];
-        const offscreen = [];
         for (const { row, item } of parsedRows) {
           if (rowMatchesCurrent(row, item)) continue;
           const rect = row.getBoundingClientRect ? row.getBoundingClientRect() : null;
-          if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 300) {
+          if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 240) {
             visible.push(item);
-          } else {
-            offscreen.push(item);
           }
+          if (visible.length >= 10) break;
         }
-        if (visible.length + offscreen.length < 20) {
+        if (visible.length < 10) {
           const links = mainScope.querySelectorAll('a[href*="/track/"]');
           for (const link of links) {
             if (link.closest('[data-testid="now-playing-widget"]')) continue;
@@ -337,17 +342,17 @@ const INJECTED_OBSERVER_JS: &str = r#"
             const item = container ? extractTrackFromRow(container) : null;
             if (!item) continue;
             const rect = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
-            if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 300) {
+            if (rect && rect.height > 0 && rect.bottom >= 0 && rect.top <= vh + 240) {
               visible.push(item);
-            } else {
-              offscreen.push(item);
             }
-            if (visible.length + offscreen.length >= 32) break;
+            if (visible.length >= 10) break;
           }
         }
-        for (const item of visible.concat(offscreen)) {
-          if (ordered.length >= 32) break;
-          pushUnique(item, "viewport");
+        for (const item of visible) {
+          if (afterCount >= 10) break;
+          if (pushUnique(item, "viewport")) {
+            afterCount += 1;
+          }
         }
       }
 
@@ -356,7 +361,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
         (currentTrackSnapshot.trackId || currentTrackSnapshot.normTitle) +
         "|" +
         ordered
-          .slice(0, 16)
+          .slice(0, 15)
           .map((x) => x.trackId || normSimple(x.title))
           .join(",");
       if (!forceEmit && sig === lastWindowSig) return;
