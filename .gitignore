@@ -1,9 +1,16 @@
 target/
 releases/
+*.app/
 .DS_Store
 *.swp
 *.log
 *.pem
 *.key
+*.p12
+*.crt
+*.cer
+*.der
 .env
 *Profile*/
+catalog_cache.json
+temp_playlist_pids.json

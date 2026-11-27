@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Security/Security.h>
 
 typedef void (*SpotAppleActionCallback)(int32_t action);
 
@@ -36,10 +37,34 @@ static void refresh_ax_menu_item(void) {
     }
 }
 
+bool spotapple_is_adhoc_signed(void) {
+    @autoreleasepool {
+        SecCodeRef selfCode = NULL;
+        if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) != errSecSuccess || !selfCode) {
+            return true;
+        }
+        SecRequirementRef req = NULL;
+        OSStatus st = SecCodeCopyDesignatedRequirement(selfCode, kSecCSDefaultFlags, &req);
+        CFRelease(selfCode);
+        if (st != errSecSuccess || !req) {
+            return true;
+        }
+        CFStringRef reqStr = NULL;
+        st = SecRequirementCopyString(req, kSecCSDefaultFlags, &reqStr);
+        CFRelease(req);
+        if (st != errSecSuccess || !reqStr) {
+            return true;
+        }
+        NSString *s = CFBridgingRelease(reqStr);
+        return [s containsString:@"cdhash"];
+    }
+}
+
 @interface SpotAppleMenuDelegate : NSObject <NSApplicationDelegate>
 - (void)onToggle:(id)sender;
 - (void)onOpenSpotify:(id)sender;
 - (void)onOpenMusic:(id)sender;
+- (void)onRefreshLibrary:(id)sender;
 - (void)onGrantAccessibility:(id)sender;
 - (void)onDismissAxPanel:(id)sender;
 - (void)onAxPoll:(NSTimer *)timer;
@@ -61,7 +86,7 @@ static void refresh_ax_menu_item(void) {
         } else {
             btn.title = @"♫ SpotApple";
         }
-        btn.toolTip = @"SpotApple v0.4.0: Spotify Frontend + Apple Music Player";
+        btn.toolTip = @"SpotApple v0.5.0: Spotify Frontend + Apple Music Player";
     }
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"SpotApple"];
@@ -97,6 +122,12 @@ static void refresh_ax_menu_item(void) {
                                              keyEquivalent:@""];
     [openAm setTarget:self];
     [menu addItem:openAm];
+
+    NSMenuItem *refreshLib = [[NSMenuItem alloc] initWithTitle:@"Refresh Apple Music Library"
+                                                        action:@selector(onRefreshLibrary:)
+                                                 keyEquivalent:@""];
+    [refreshLib setTarget:self];
+    [menu addItem:refreshLib];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -134,6 +165,10 @@ static void refresh_ax_menu_item(void) {
 
 - (void)onOpenMusic:(id)sender {
     if (g_action_cb) g_action_cb(3);
+}
+
+- (void)onRefreshLibrary:(id)sender {
+    if (g_action_cb) g_action_cb(7);
 }
 
 - (void)onGrantAccessibility:(id)sender {
@@ -205,28 +240,36 @@ void spotapple_show_accessibility_guide(void) {
             return;
         }
         if (!g_ax_panel) {
-            NSRect rect = NSMakeRect(0, 0, 460, 172);
+            bool isAdhoc = spotapple_is_adhoc_signed();
+            NSRect rect = NSMakeRect(0, 0, 480, 192);
             g_ax_panel = [[NSPanel alloc] initWithContentRect:rect
                                                     styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-            [g_ax_panel setTitle:@"SpotApple — Enable Accessibility Once"];
+            [g_ax_panel setTitle:(isAdhoc ? @"SpotApple — Enable Accessibility (Ad-Hoc Build)"
+                                          : @"SpotApple — Enable Accessibility Once")];
             [g_ax_panel setLevel:NSFloatingWindowLevel];
             [g_ax_panel center];
 
             NSView *content = g_ax_panel.contentView;
-            NSTextField *msg = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 62, 420, 88)];
+            NSTextField *msg = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 62, 440, 110)];
             [msg setEditable:NO];
             [msg setBezeled:NO];
             [msg setDrawsBackground:NO];
-            [msg setStringValue:
-                @"To auto-play new non-library Apple Music songs:\n"
-                @"1. Click Open Accessibility Settings below.\n"
-                @"2. If SpotApple is already listed from an older version, select it and click (−) remove, then click (+) to add /Applications/SpotApple.app.\n"
-                @"This window closes automatically once enabled."];
+            if (isAdhoc) {
+                [msg setStringValue:
+                    @"This build is ad-hoc signed (CDHash-pinned), so macOS resets Accessibility after rebuilds. Tip: build via ./scripts/build_app.sh for persistent local signing.\n"
+                    @"1. Click Open Accessibility Settings below.\n"
+                    @"2. Select any older SpotApple entry and click (−), then click (+) to add /Applications/SpotApple.app."];
+            } else {
+                [msg setStringValue:
+                    @"SpotApple uses Accessibility once to play/stage brand-new non-library Apple Music songs (library & staged tracks play directly).\n"
+                    @"1. Click Open Accessibility Settings below and enable SpotApple.\n"
+                    @"2. Upgrading from an older ad-hoc build? Remove the old entry (−) and (+) add /Applications/SpotApple.app once — future rebuilds keep this permission automatically."];
+            }
             [content addSubview:msg];
 
-            NSButton *openBtn = [[NSButton alloc] initWithFrame:NSMakeRect(240, 18, 200, 32)];
+            NSButton *openBtn = [[NSButton alloc] initWithFrame:NSMakeRect(260, 18, 200, 32)];
             [openBtn setTitle:@"Open Accessibility Settings"];
             [openBtn setBezelStyle:NSBezelStyleRounded];
             [openBtn setKeyEquivalent:@"\r"];

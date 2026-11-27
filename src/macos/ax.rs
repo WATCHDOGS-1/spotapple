@@ -25,6 +25,8 @@ extern "C" {
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
+    fn CFStringGetLength(the_string: CFStringRef) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringCreateWithCString(
         alloc: *const c_void,
         c_str: *const i8,
@@ -54,9 +56,12 @@ extern "C" {
         attribute: CFStringRef,
         value: CFTypeRef,
     ) -> AXError;
+    fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> AXError;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
-    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32)
-        -> AXError;
+    fn AXUIElementSetMessagingTimeout(
+        element: AXUIElementRef,
+        timeout_in_seconds: f32,
+    ) -> AXError;
 }
 
 struct CfRef(CFTypeRef);
@@ -118,8 +123,27 @@ fn cf_to_string(val: CFTypeRef) -> Option<String> {
             buf.len() as isize,
             K_CF_STRING_ENCODING_UTF8,
         ) {
-            Some(
+            return Some(
                 CStr::from_ptr(buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+
+        let len = CFStringGetLength(val);
+        let max_bytes = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8);
+        if max_bytes <= 0 || max_bytes > 1_048_576 {
+            return None;
+        }
+        let mut dyn_buf = vec![0i8; (max_bytes + 1) as usize];
+        if CFStringGetCString(
+            val,
+            dyn_buf.as_mut_ptr(),
+            dyn_buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        ) {
+            Some(
+                CStr::from_ptr(dyn_buf.as_ptr())
                     .to_string_lossy()
                     .into_owned(),
             )
@@ -145,8 +169,8 @@ fn ax_attr_string(el: AXUIElementRef, attr_name: &str) -> Option<String> {
     cf_to_string(val.as_ptr())
 }
 
-fn ax_children(el: AXUIElementRef) -> Vec<CfRef> {
-    let Some(arr) = ax_attr(el, "AXChildren") else {
+fn ax_attr_array(el: AXUIElementRef, attr_name: &str) -> Vec<CfRef> {
+    let Some(arr) = ax_attr(el, attr_name) else {
         return Vec::new();
     };
     unsafe {
@@ -156,12 +180,287 @@ fn ax_children(el: AXUIElementRef) -> Vec<CfRef> {
         let n = CFArrayGetCount(arr.as_ptr());
         let mut out = Vec::with_capacity(n.max(0) as usize);
         for i in 0..n {
-            if let Some(child) = CfRef::from_borrowed(CFArrayGetValueAtIndex(arr.as_ptr(), i)) {
-                out.push(child);
+            if let Some(item) = CfRef::from_borrowed(CFArrayGetValueAtIndex(arr.as_ptr(), i)) {
+                out.push(item);
             }
         }
         out
     }
+}
+
+fn ax_role(el: AXUIElementRef) -> Option<String> {
+    ax_attr_string(el, "AXRole")
+}
+
+fn ax_identifier(el: AXUIElementRef) -> Option<String> {
+    ax_attr_string(el, "AXIdentifier")
+}
+
+fn ax_title(el: AXUIElementRef) -> Option<String> {
+    ax_attr_string(el, "AXTitle")
+}
+
+fn ax_desc(el: AXUIElementRef) -> Option<String> {
+    ax_attr_string(el, "AXDescription")
+}
+
+fn ax_children(el: AXUIElementRef) -> Vec<CfRef> {
+    ax_attr_array(el, "AXChildren")
+}
+
+fn ax_actions(el: AXUIElementRef) -> Vec<String> {
+    let mut raw: CFArrayRef = std::ptr::null();
+    let err = unsafe { AXUIElementCopyActionNames(el, &mut raw) };
+    if err != 0 || raw.is_null() {
+        return Vec::new();
+    }
+    let Some(arr) = (unsafe { CfRef::from_owned(raw) }) else {
+        return Vec::new();
+    };
+    unsafe {
+        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        let n = CFArrayGetCount(arr.as_ptr());
+        let mut out = Vec::with_capacity(n.max(0) as usize);
+        for i in 0..n {
+            if let Some(s) = cf_to_string(CFArrayGetValueAtIndex(arr.as_ptr(), i)) {
+                out.push(s);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowButtonKind {
+    Play,
+    More,
+    Favorite,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuItemKind {
+    AddToTempPlaylist,
+    AddToPlaylistSubmenu,
+    PlayNow,
+    PlayNext,
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct RowTextInfo {
+    title_candidates: Vec<String>,
+    artist_candidates: Vec<String>,
+    durations_ms: Vec<u64>,
+    has_interactive_controls: bool,
+}
+
+fn is_ignored_subtree(role: &str, desc: Option<&str>, id: Option<&str>) -> bool {
+    if matches!(role, "AXToolbar" | "AXMenuBar" | "AXMenu") {
+        return true;
+    }
+    if id == Some("MiniPlayer") || desc == Some("Mini Player") {
+        return true;
+    }
+    if id == Some("Sidebar") || desc == Some("Sidebar") {
+        return true;
+    }
+    if role == "AXOutline" && id != Some("trackTable") && desc != Some("track list") {
+        return true;
+    }
+    false
+}
+
+fn is_track_container(role: &str, id: Option<&str>, desc: Option<&str>) -> bool {
+    if id == Some("trackTable") {
+        return true;
+    }
+    if role == "AXTable" {
+        return true;
+    }
+    if role == "AXList" && !is_ignored_subtree(role, desc, id) {
+        return true;
+    }
+    false
+}
+
+fn classify_header_play_button(id: Option<&str>, title: Option<&str>, desc: Option<&str>) -> bool {
+    if id == Some("play") {
+        return true;
+    }
+    let t = title.unwrap_or("").trim();
+    let d = desc.unwrap_or("").trim();
+    t.eq_ignore_ascii_case("play") && (d.is_empty() || d.eq_ignore_ascii_case("play"))
+}
+
+fn classify_row_button(id: Option<&str>, title: Option<&str>, desc: Option<&str>) -> RowButtonKind {
+    if matches!(id, Some("actionButton" | "moreBtn" | "moreButton")) {
+        return RowButtonKind::More;
+    }
+    if matches!(id, Some("playButton" | "play")) {
+        return RowButtonKind::Play;
+    }
+    if matches!(id, Some("favoriteBtn" | "favouriteBtn")) {
+        return RowButtonKind::Favorite;
+    }
+
+    let d_low = desc.unwrap_or("").trim().to_ascii_lowercase();
+    let t_low = title.unwrap_or("").trim().to_ascii_lowercase();
+
+    if matches!(
+        d_low.as_str(),
+        "more" | "more actions" | "actions" | "..." | "…"
+    ) || matches!(
+        t_low.as_str(),
+        "more" | "more actions" | "actions" | "..." | "…"
+    ) {
+        return RowButtonKind::More;
+    }
+    if matches!(d_low.as_str(), "play" | "play song")
+        || matches!(t_low.as_str(), "play" | "play song")
+    {
+        return RowButtonKind::Play;
+    }
+    if d_low.contains("favo") || t_low.contains("favo") {
+        return RowButtonKind::Favorite;
+    }
+    RowButtonKind::Other
+}
+
+fn classify_menu_item(title: &str, id: Option<&str>, temp_playlist_name: &str) -> MenuItemKind {
+    let trimmed = title.trim();
+    if trimmed == temp_playlist_name {
+        return MenuItemKind::AddToTempPlaylist;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let id_low = id.unwrap_or("").to_ascii_lowercase();
+
+    if id_low.contains("addtoplaylist")
+        || matches!(low.as_str(), "add to playlist" | "add to a playlist")
+    {
+        return MenuItemKind::AddToPlaylistSubmenu;
+    }
+    if matches!(low.as_str(), "play" | "play now" | "play song")
+        || matches!(id_low.as_str(), "play" | "playnow" | "playsong")
+    {
+        return MenuItemKind::PlayNow;
+    }
+    if low == "play next" || id_low == "playnext" {
+        return MenuItemKind::PlayNext;
+    }
+    MenuItemKind::Other
+}
+
+fn parse_duration_ms_from_text(s: &str) -> Option<u64> {
+    let clean = s.trim();
+    if clean.is_empty() || clean.starts_with('-') {
+        return None;
+    }
+    let mut parts = clean.split(':');
+    let a = parts.next()?.parse::<u64>().ok()?;
+    let b_str = parts.next()?;
+    if b_str.len() != 2 {
+        return None;
+    }
+    let b = b_str.parse::<u64>().ok()?;
+    if b >= 60 {
+        return None;
+    }
+    if let Some(c_str) = parts.next() {
+        if parts.next().is_some() || c_str.len() != 2 {
+            return None;
+        }
+        let c = c_str.parse::<u64>().ok()?;
+        if c >= 60 {
+            return None;
+        }
+        Some((a * 3600 + b * 60 + c) * 1000)
+    } else {
+        Some((a * 60 + b) * 1000)
+    }
+}
+
+fn score_track_row(
+    info: &RowTextInfo,
+    norm_target: &str,
+    norm_artist: &str,
+    expected_duration_ms: u64,
+) -> i32 {
+    if !info.has_interactive_controls && info.durations_ms.is_empty() {
+        return 0;
+    }
+
+    let mut has_exact_title = false;
+    let mut has_partial_title = false;
+    let mut has_secondary_artist = false;
+    let mut has_any_artist = false;
+
+    for t in &info.title_candidates {
+        let nt = normalize_title(t);
+        if nt.is_empty() {
+            continue;
+        }
+        if nt == norm_target {
+            has_exact_title = true;
+        } else if nt.len() >= 3
+            && norm_target.len() >= 3
+            && (nt.contains(norm_target) || norm_target.contains(&nt))
+        {
+            has_partial_title = true;
+        }
+        if !norm_artist.is_empty() && (nt.contains(norm_artist) || norm_artist.contains(&nt)) {
+            has_any_artist = true;
+        }
+    }
+
+    for a in &info.artist_candidates {
+        let na = normalize_title(a);
+        if na.is_empty() {
+            continue;
+        }
+        if !norm_artist.is_empty() && (na.contains(norm_artist) || norm_artist.contains(&na)) {
+            has_secondary_artist = true;
+            has_any_artist = true;
+        }
+    }
+
+    let mut score = if has_exact_title {
+        100
+    } else if has_partial_title {
+        60
+    } else {
+        0
+    };
+
+    if score == 0 {
+        return 0;
+    }
+
+    if has_secondary_artist {
+        score += 25;
+    } else if has_any_artist {
+        score += 15;
+    }
+
+    if expected_duration_ms > 0 && !info.durations_ms.is_empty() {
+        let best_diff = info
+            .durations_ms
+            .iter()
+            .map(|&d| d.abs_diff(expected_duration_ms))
+            .min()
+            .unwrap_or(u64::MAX);
+        if best_diff <= 4_000 {
+            score += 15;
+        } else if best_diff <= 10_000 {
+            score += 5;
+        } else if best_diff >= 25_000 {
+            score -= 20;
+        }
+    }
+
+    score
 }
 
 fn find_all_by_role_bounded(
@@ -174,7 +473,11 @@ fn find_all_by_role_bounded(
     if depth > max_depth {
         return;
     }
-    if ax_attr_string(root, "AXRole").as_deref() == Some(target_role) {
+    let role = ax_role(root).unwrap_or_default();
+    if depth > 0 && is_ignored_subtree(&role, ax_desc(root).as_deref(), ax_identifier(root).as_deref()) {
+        return;
+    }
+    if role == target_role {
         if let Some(retained) = unsafe { CfRef::from_borrowed(root) } {
             out.push(retained);
         }
@@ -184,46 +487,126 @@ fn find_all_by_role_bounded(
     }
 }
 
-fn find_track_table_fast(win: AXUIElementRef) -> Option<CfRef> {
+fn find_menus_bounded(
+    root: AXUIElementRef,
+    out: &mut Vec<CfRef>,
+    depth: usize,
+    max_depth: usize,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let role = ax_role(root).unwrap_or_default();
+    if matches!(role.as_str(), "AXMenuBar" | "AXToolbar") {
+        return;
+    }
+    if role == "AXMenu" {
+        if let Some(retained) = unsafe { CfRef::from_borrowed(root) } {
+            out.push(retained);
+        }
+        return;
+    }
+    for child in ax_children(root) {
+        find_menus_bounded(child.as_ptr(), out, depth + 1, max_depth);
+    }
+}
+
+fn find_track_container_fast(win: AXUIElementRef) -> Option<CfRef> {
     let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
     let root = unsafe { CfRef::from_borrowed(win)? };
     queue.push_back((root, 0));
 
+    let mut fallback_list: Option<CfRef> = None;
+
     while let Some((node, depth)) = queue.pop_front() {
-        let role = ax_attr_string(node.as_ptr(), "AXRole").unwrap_or_default();
-        if role == "AXOutline" {
+        let role = ax_role(node.as_ptr()).unwrap_or_default();
+        let desc = ax_desc(node.as_ptr());
+        let id = ax_identifier(node.as_ptr());
+
+        if depth > 0 && is_ignored_subtree(&role, desc.as_deref(), id.as_deref()) {
             continue;
         }
-        if role == "AXGroup"
-            && ax_attr_string(node.as_ptr(), "AXDescription").as_deref() == Some("Mini Player")
-        {
-            continue;
-        }
-        if role == "AXTable" {
+        if id.as_deref() == Some("trackTable") || role == "AXTable" {
             return Some(node);
         }
-        if depth < 7 {
+        if is_track_container(&role, id.as_deref(), desc.as_deref()) && fallback_list.is_none() {
+            fallback_list = unsafe { CfRef::from_borrowed(node.as_ptr()) };
+        }
+        if depth < 14 {
             for child in ax_children(node.as_ptr()) {
                 queue.push_back((child, depth + 1));
             }
         }
     }
-    None
+    fallback_list
 }
 
-fn collect_texts(root: AXUIElementRef, out: &mut Vec<String>, depth: usize) {
+fn extract_candidate_rows(container: AXUIElementRef) -> Vec<CfRef> {
+    let direct_rows = ax_attr_array(container, "AXRows");
+    let source = if !direct_rows.is_empty() {
+        direct_rows
+    } else {
+        ax_children(container)
+    };
+
+    let ax_rows: Vec<CfRef> = source
+        .into_iter()
+        .filter(|el| ax_role(el.as_ptr()).as_deref() == Some("AXRow"))
+        .collect();
+    if !ax_rows.is_empty() {
+        return ax_rows;
+    }
+
+    // Fallback for future SwiftUI/List containers that use AXGroup rows instead of AXRow
+    ax_children(container)
+        .into_iter()
+        .filter(|el| matches!(ax_role(el.as_ptr()).as_deref(), Some("AXGroup" | "AXCell")))
+        .collect()
+}
+
+fn collect_row_info(row: AXUIElementRef, info: &mut RowTextInfo, depth: usize) {
     if depth > 6 {
         return;
     }
+    let role = ax_role(row).unwrap_or_default();
+    let id = ax_identifier(row);
+
+    if role == "AXButton" {
+        info.has_interactive_controls = true;
+        if classify_row_button(
+            id.as_deref(),
+            ax_title(row).as_deref(),
+            ax_desc(row).as_deref(),
+        ) != RowButtonKind::Other
+        {
+            return;
+        }
+    }
+    if id.as_deref() == Some("trackNumber") {
+        return;
+    }
+
+    let is_artist_node = id.as_deref() == Some("secondaryLine");
     for attr in ["AXValue", "AXTitle", "AXDescription"] {
-        if let Some(s) = ax_attr_string(root, attr) {
-            if !s.is_empty() {
-                out.push(s);
+        if let Some(s) = ax_attr_string(row, attr) {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ms) = parse_duration_ms_from_text(trimmed) {
+                info.durations_ms.push(ms);
+                continue;
+            }
+            if is_artist_node {
+                info.artist_candidates.push(trimmed.to_string());
+            } else if role != "AXButton" {
+                info.title_candidates.push(trimmed.to_string());
             }
         }
     }
-    for child in ax_children(root) {
-        collect_texts(child.as_ptr(), out, depth + 1);
+
+    for child in ax_children(row) {
+        collect_row_info(child.as_ptr(), info, depth + 1);
     }
 }
 
@@ -280,19 +663,8 @@ impl std::fmt::Display for AxPlayError {
 
 fn collect_candidate_windows(app: AXUIElementRef) -> Vec<CfRef> {
     let mut out = Vec::new();
-    if let Some(windows) = ax_attr(app, "AXWindows") {
-        let win_count = unsafe {
-            if CFGetTypeID(windows.as_ptr()) == CFArrayGetTypeID() {
-                CFArrayGetCount(windows.as_ptr())
-            } else {
-                0
-            }
-        };
-        for i in 0..win_count {
-            if let Some(w) = unsafe { CfRef::from_borrowed(CFArrayGetValueAtIndex(windows.as_ptr(), i)) } {
-                out.push(w);
-            }
-        }
+    for w in ax_attr_array(app, "AXWindows") {
+        out.push(w);
     }
     for attr in ["AXMainWindow", "AXFocusedWindow"] {
         if let Some(w) = ax_attr(app, attr) {
@@ -301,7 +673,7 @@ fn collect_candidate_windows(app: AXUIElementRef) -> Vec<CfRef> {
     }
     if out.is_empty() {
         for ch in ax_children(app) {
-            if ax_attr_string(ch.as_ptr(), "AXRole").as_deref() == Some("AXWindow") {
+            if ax_role(ch.as_ptr()).as_deref() == Some("AXWindow") {
                 out.push(ch);
             }
         }
@@ -312,6 +684,7 @@ fn collect_candidate_windows(app: AXUIElementRef) -> Vec<CfRef> {
 pub fn trigger_catalog_play_blocking(
     expected_title: &str,
     expected_artist: &str,
+    expected_duration_ms: u64,
     music_already_active: bool,
     active_gen: &AtomicU64,
     my_gen: u64,
@@ -319,6 +692,7 @@ pub fn trigger_catalog_play_blocking(
     run_catalog_row_action(
         expected_title,
         expected_artist,
+        expected_duration_ms,
         music_already_active,
         false,
         active_gen,
@@ -329,12 +703,14 @@ pub fn trigger_catalog_play_blocking(
 pub fn stage_catalog_track_blocking(
     expected_title: &str,
     expected_artist: &str,
+    expected_duration_ms: u64,
     stage_gen: &AtomicU64,
     my_gen: u64,
 ) -> Result<CatalogPlayTrigger, AxPlayError> {
     run_catalog_row_action(
         expected_title,
         expected_artist,
+        expected_duration_ms,
         false,
         true,
         stage_gen,
@@ -345,6 +721,7 @@ pub fn stage_catalog_track_blocking(
 fn run_catalog_row_action(
     expected_title: &str,
     expected_artist: &str,
+    expected_duration_ms: u64,
     music_already_active: bool,
     stage_only: bool,
     cancel_gen: &AtomicU64,
@@ -373,9 +750,11 @@ fn run_catalog_row_action(
 
         for win in collect_candidate_windows(app.as_ptr()) {
             if let Some(trigger) = try_trigger_in_window(
+                app.as_ptr(),
                 win.as_ptr(),
                 &norm_target,
                 &norm_artist,
+                expected_duration_ms,
                 music_already_active,
                 stage_only,
                 cancel_gen,
@@ -394,66 +773,87 @@ fn run_catalog_row_action(
     }
 }
 
+fn collect_menu_items_recursive(menu: AXUIElementRef, out: &mut Vec<CfRef>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    for item in ax_children(menu) {
+        if ax_role(item.as_ptr()).as_deref() != Some("AXMenuItem") {
+            continue;
+        }
+        if let Some(cloned) = unsafe { CfRef::from_borrowed(item.as_ptr()) } {
+            out.push(cloned);
+        }
+        for child in ax_children(item.as_ptr()) {
+            if ax_role(child.as_ptr()).as_deref() == Some("AXMenu") {
+                collect_menu_items_recursive(child.as_ptr(), out, depth + 1);
+            }
+        }
+    }
+}
+
+fn find_open_menus(
+    app: AXUIElementRef,
+    win: AXUIElementRef,
+    container: AXUIElementRef,
+    row: AXUIElementRef,
+    more_btn: Option<AXUIElementRef>,
+) -> Vec<CfRef> {
+    let mut menus = Vec::new();
+    if let Some(btn) = more_btn {
+        find_menus_bounded(btn, &mut menus, 0, 4);
+    }
+    if menus.is_empty() {
+        find_menus_bounded(row, &mut menus, 0, 4);
+    }
+    if menus.is_empty() {
+        find_menus_bounded(container, &mut menus, 0, 3);
+    }
+    if menus.is_empty() {
+        find_menus_bounded(win, &mut menus, 0, 5);
+    }
+    if menus.is_empty() {
+        for ch in ax_children(app) {
+            if ax_role(ch.as_ptr()).as_deref() == Some("AXMenu") {
+                menus.push(ch);
+            }
+        }
+    }
+    menus
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_trigger_in_window(
+    app: AXUIElementRef,
     win: AXUIElementRef,
     norm_target: &str,
     norm_artist: &str,
+    expected_duration_ms: u64,
     music_already_active: bool,
     stage_only: bool,
     active_gen: &AtomicU64,
     my_gen: u64,
 ) -> Result<Option<CatalogPlayTrigger>, AxPlayError> {
-    let Some(table) = find_track_table_fast(win) else {
+    let Some(table) = find_track_container_fast(win) else {
         return Ok(None);
     };
 
-    let table_rows: Vec<CfRef> = ax_children(table.as_ptr())
-        .into_iter()
-        .filter(|r| {
-            ax_attr_string(r.as_ptr(), "AXRole").as_deref() == Some("AXRow")
-                && ax_attr_string(r.as_ptr(), "AXSubrole").as_deref() == Some("AXTableRow")
-        })
-        .collect();
-
-    if table_rows.is_empty() {
+    let candidate_rows = extract_candidate_rows(table.as_ptr());
+    if candidate_rows.is_empty() {
         return Ok(None);
     }
 
     let mut matched_row: Option<CfRef> = None;
     let mut best_score = 0i32;
+    let mut playable_row_count = 0usize;
 
-    for row in &table_rows {
-        let mut texts = Vec::new();
-        collect_texts(row.as_ptr(), &mut texts, 0);
-        let mut row_score = 0i32;
-        let mut has_exact_title = false;
-        let mut has_partial_title = false;
-        let mut has_artist = false;
-
-        for t in &texts {
-            let nt = normalize_title(t);
-            if nt.is_empty() {
-                continue;
-            }
-            if nt == norm_target {
-                has_exact_title = true;
-            } else if nt.contains(norm_target) || norm_target.contains(&nt) {
-                has_partial_title = true;
-            }
-            if !norm_artist.is_empty() && (nt.contains(norm_artist) || norm_artist.contains(&nt)) {
-                has_artist = true;
-            }
+    for row in &candidate_rows {
+        let mut info = RowTextInfo::default();
+        collect_row_info(row.as_ptr(), &mut info, 0);
+        if info.has_interactive_controls || !info.durations_ms.is_empty() {
+            playable_row_count += 1;
         }
-
-        if has_exact_title {
-            row_score += 100;
-        } else if has_partial_title {
-            row_score += 60;
-        }
-        if has_artist {
-            row_score += 20;
-        }
-
+        let row_score = score_track_row(&info, norm_target, norm_artist, expected_duration_ms);
         if row_score > best_score {
             best_score = row_score;
             matched_row = unsafe { CfRef::from_borrowed(row.as_ptr()) };
@@ -468,13 +868,16 @@ fn try_trigger_in_window(
         return Ok(None);
     };
 
-    if !stage_only && table_rows.len() == 1 {
+    // Single-track release (even when a "Disc 1" divider row is present): header Play is 1 click with no popup menu.
+    if !stage_only && playable_row_count == 1 {
         let mut buttons = Vec::new();
-        find_all_by_role_bounded(win, "AXButton", &mut buttons, 0, 5);
+        find_all_by_role_bounded(win, "AXButton", &mut buttons, 0, 8);
         for btn in buttons {
-            if ax_attr_string(btn.as_ptr(), "AXTitle").as_deref() == Some("Play")
-                && ax_attr_string(btn.as_ptr(), "AXDescription").as_deref() == Some("play")
-                && ax_perform(btn.as_ptr(), "AXPress") == 0
+            if classify_header_play_button(
+                ax_identifier(btn.as_ptr()).as_deref(),
+                ax_title(btn.as_ptr()).as_deref(),
+                ax_desc(btn.as_ptr()).as_deref(),
+            ) && ax_perform(btn.as_ptr(), "AXPress") == 0
             {
                 return Ok(Some(CatalogPlayTrigger::StartedDirect));
             }
@@ -482,14 +885,24 @@ fn try_trigger_in_window(
     }
 
     let _ = ax_perform(row.as_ptr(), "AXScrollToVisible");
+    for cell in ax_children(row.as_ptr()) {
+        if ax_role(cell.as_ptr()).as_deref() == Some("AXCell") {
+            let _ = ax_perform(cell.as_ptr(), "AXScrollToVisible");
+            break;
+        }
+    }
     let _ = ax_set_selected(row.as_ptr());
 
     let mut row_buttons = Vec::new();
-    find_all_by_role_bounded(row.as_ptr(), "AXButton", &mut row_buttons, 0, 4);
+    find_all_by_role_bounded(row.as_ptr(), "AXButton", &mut row_buttons, 0, 5);
 
     if !stage_only {
         for btn in &row_buttons {
-            if ax_attr_string(btn.as_ptr(), "AXDescription").as_deref() == Some("Play")
+            if classify_row_button(
+                ax_identifier(btn.as_ptr()).as_deref(),
+                ax_title(btn.as_ptr()).as_deref(),
+                ax_desc(btn.as_ptr()).as_deref(),
+            ) == RowButtonKind::Play
                 && ax_perform(btn.as_ptr(), "AXPress") == 0
             {
                 return Ok(Some(CatalogPlayTrigger::StartedDirect));
@@ -497,52 +910,103 @@ fn try_trigger_in_window(
         }
     }
 
-    let more_btn = row_buttons
-        .into_iter()
-        .find(|b| ax_attr_string(b.as_ptr(), "AXDescription").as_deref() == Some("More"))
-        .ok_or_else(|| AxPlayError::Other("Could not find 'More' button on Music.app track row".to_string()))?;
+    let mut more_btn: Option<CfRef> = None;
+    let mut trailing_other_btn: Option<CfRef> = None;
+    for btn in row_buttons {
+        match classify_row_button(
+            ax_identifier(btn.as_ptr()).as_deref(),
+            ax_title(btn.as_ptr()).as_deref(),
+            ax_desc(btn.as_ptr()).as_deref(),
+        ) {
+            RowButtonKind::More => {
+                more_btn = Some(btn);
+                break;
+            }
+            RowButtonKind::Other => {
+                trailing_other_btn = Some(btn);
+            }
+            RowButtonKind::Favorite | RowButtonKind::Play => {}
+        }
+    }
+    if more_btn.is_none() {
+        more_btn = trailing_other_btn;
+    }
 
-    // Short messaging timeout is critical: Music.app's More button blocks AXPress
-    // while displaying its popup menu, so 0.08s prevents blocking the caller for 250-1500ms.
-    unsafe { AXUIElementSetMessagingTimeout(more_btn.as_ptr(), 0.08) };
-    let _ = ax_perform(more_btn.as_ptr(), "AXPress");
+    if let Some(ref btn) = more_btn {
+        // Short messaging timeout is critical: Music.app's More button blocks AXPress
+        // while displaying its popup menu, so 0.08s prevents blocking the caller for 250-1500ms.
+        unsafe { AXUIElementSetMessagingTimeout(btn.as_ptr(), 0.08) };
+        let _ = ax_perform(btn.as_ptr(), "AXPress");
+    } else if ax_actions(row.as_ptr()).iter().any(|a| a == "AXShowMenu") {
+        let _ = ax_perform(row.as_ptr(), "AXShowMenu");
+    } else if ax_actions(table.as_ptr()).iter().any(|a| a == "AXShowMenu") {
+        let _ = ax_perform(table.as_ptr(), "AXShowMenu");
+    } else {
+        return Err(AxPlayError::Other(
+            "Could not find 'More' button or context menu on Music.app track row".to_string(),
+        ));
+    }
 
     let mut play_item: Option<CfRef> = None;
     let mut play_next_item: Option<CfRef> = None;
+    let mut expanded_playlist_submenu = false;
 
     for attempt in 0..90 {
         if active_gen.load(Ordering::Acquire) != my_gen {
-            let _ = ax_perform(more_btn.as_ptr(), "AXCancel");
+            if let Some(ref btn) = more_btn {
+                let _ = ax_perform(btn.as_ptr(), "AXCancel");
+            }
+            let _ = ax_perform(win, "AXCancel");
             return Err(AxPlayError::Cancelled);
         }
 
-        let mut menus = Vec::new();
-        find_all_by_role_bounded(more_btn.as_ptr(), "AXMenu", &mut menus, 0, 4);
-        if menus.is_empty() {
-            find_all_by_role_bounded(row.as_ptr(), "AXMenu", &mut menus, 0, 4);
-        }
+        let menus = find_open_menus(
+            app,
+            win,
+            table.as_ptr(),
+            row.as_ptr(),
+            more_btn.as_ref().map(|b| b.as_ptr()),
+        );
+        let mut playlist_submenu_item: Option<CfRef> = None;
 
-        for menu in menus {
-            for item in ax_children(menu.as_ptr()) {
-                if ax_attr_string(item.as_ptr(), "AXRole").as_deref() != Some("AXMenuItem") {
-                    continue;
-                }
-                let title = ax_attr_string(item.as_ptr(), "AXTitle").unwrap_or_default();
-                if title == TEMP_PLAYLIST_NAME {
-                    unsafe { AXUIElementSetMessagingTimeout(item.as_ptr(), 0.25) };
-                    if ax_perform(item.as_ptr(), "AXPress") == 0 {
-                        return Ok(Some(CatalogPlayTrigger::AddedToTempPlaylist));
+        for menu in &menus {
+            let mut items = Vec::new();
+            collect_menu_items_recursive(menu.as_ptr(), &mut items, 0);
+            for item in items {
+                let title = ax_title(item.as_ptr()).unwrap_or_default();
+                let id = ax_identifier(item.as_ptr());
+                match classify_menu_item(&title, id.as_deref(), TEMP_PLAYLIST_NAME) {
+                    MenuItemKind::AddToTempPlaylist => {
+                        unsafe { AXUIElementSetMessagingTimeout(item.as_ptr(), 0.25) };
+                        if ax_perform(item.as_ptr(), "AXPress") == 0 {
+                            return Ok(Some(CatalogPlayTrigger::AddedToTempPlaylist));
+                        }
                     }
-                } else if title == "Play" || title == "Play Now" {
-                    play_item = Some(item);
-                } else if title == "Play Next" {
-                    play_next_item = Some(item);
+                    MenuItemKind::AddToPlaylistSubmenu => {
+                        playlist_submenu_item = Some(item);
+                    }
+                    MenuItemKind::PlayNow => {
+                        play_item = Some(item);
+                    }
+                    MenuItemKind::PlayNext => {
+                        play_next_item = Some(item);
+                    }
+                    MenuItemKind::Other => {}
                 }
             }
         }
 
-        // Fallback if temp playlist submenu entry didn't appear after ~540ms
-        if !stage_only && attempt >= 45 {
+        // If "Add to Playlist" submenu hasn't materialized TEMP_PLAYLIST_NAME yet, nudge it open once.
+        if !expanded_playlist_submenu && attempt >= 4 {
+            if let Some(ref sub_item) = playlist_submenu_item {
+                expanded_playlist_submenu = true;
+                unsafe { AXUIElementSetMessagingTimeout(sub_item.as_ptr(), 0.08) };
+                let _ = ax_perform(sub_item.as_ptr(), "AXPress");
+            }
+        }
+
+        // Fallback if temp playlist submenu entry didn't appear after ~480ms
+        if !stage_only && attempt >= 40 {
             if let Some(ref item) = play_item {
                 if ax_perform(item.as_ptr(), "AXPress") == 0 {
                     return Ok(Some(CatalogPlayTrigger::StartedDirect));
@@ -560,8 +1024,90 @@ fn try_trigger_in_window(
         std::thread::sleep(Duration::from_millis(12));
     }
 
-    let _ = ax_perform(more_btn.as_ptr(), "AXCancel");
+    if let Some(ref btn) = more_btn {
+        let _ = ax_perform(btn.as_ptr(), "AXCancel");
+    }
+    let _ = ax_perform(win, "AXCancel");
     Err(AxPlayError::Other(
         "Opened More menu in Music.app but could not trigger playback".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations_strictly() {
+        assert_eq!(parse_duration_ms_from_text("3:39"), Some(219_000));
+        assert_eq!(parse_duration_ms_from_text("1:02:05"), Some(3_725_000));
+        assert_eq!(parse_duration_ms_from_text("-1:20"), None);
+        assert_eq!(parse_duration_ms_from_text("2026"), None);
+        assert_eq!(parse_duration_ms_from_text("3:75"), None);
+    }
+
+    #[test]
+    fn scores_rows_ignoring_disc_dividers_and_disambiguating_by_duration() {
+        let divider = RowTextInfo {
+            title_candidates: vec!["Disc 1".to_string()],
+            artist_candidates: vec![],
+            durations_ms: vec![],
+            has_interactive_controls: false,
+        };
+        assert_eq!(score_track_row(&divider, "disc 1", "", 0), 0);
+
+        let radio_edit = RowTextInfo {
+            title_candidates: vec!["Sports car".to_string()],
+            artist_candidates: vec!["Tate McRae".to_string()],
+            durations_ms: vec![167_000],
+            has_interactive_controls: true,
+        };
+        let extended = RowTextInfo {
+            title_candidates: vec!["Sports car".to_string()],
+            artist_candidates: vec!["Tate McRae".to_string()],
+            durations_ms: vec![240_000],
+            has_interactive_controls: true,
+        };
+        assert!(
+            score_track_row(&radio_edit, "sports car", "tate mcrae", 167_500)
+                > score_track_row(&extended, "sports car", "tate mcrae", 167_500)
+        );
+    }
+
+    #[test]
+    fn classifies_buttons_by_identifier_and_locale_independent_hints() {
+        assert_eq!(
+            classify_row_button(Some("actionButton"), None, Some("Weitere Optionen")),
+            RowButtonKind::More
+        );
+        assert_eq!(
+            classify_row_button(Some("favoriteBtn"), None, Some("Favorit")),
+            RowButtonKind::Favorite
+        );
+        assert_eq!(
+            classify_row_button(None, None, Some("Play")),
+            RowButtonKind::Play
+        );
+        assert_eq!(
+            classify_row_button(None, None, Some("Play Next")),
+            RowButtonKind::Other
+        );
+        assert!(classify_header_play_button(Some("play"), Some("Reproducir"), Some("reproducir")));
+    }
+
+    #[test]
+    fn classifies_menu_items_and_temp_playlist() {
+        assert_eq!(
+            classify_menu_item("zzzSpotAppleCache", None, TEMP_PLAYLIST_NAME),
+            MenuItemKind::AddToTempPlaylist
+        );
+        assert_eq!(
+            classify_menu_item("Add to Playlist", None, TEMP_PLAYLIST_NAME),
+            MenuItemKind::AddToPlaylistSubmenu
+        );
+        assert_eq!(
+            classify_menu_item("Play Next", None, TEMP_PLAYLIST_NAME),
+            MenuItemKind::PlayNext
+        );
+    }
 }

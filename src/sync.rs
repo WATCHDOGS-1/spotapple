@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Default)]
@@ -136,7 +136,7 @@ impl TrackKey {
 
 pub struct SyncEngine {
     config: Config,
-    library: Arc<LibraryIndex>,
+    library: Arc<RwLock<LibraryIndex>>,
     catalog: Arc<Mutex<CatalogResolver>>,
     session_cache: Arc<Mutex<SessionPlaylistCache>>,
     music_ui_lock: Arc<Mutex<()>>,
@@ -162,7 +162,7 @@ impl SyncEngine {
         let now = Instant::now();
         Self {
             config,
-            library: Arc::new(library),
+            library: Arc::new(RwLock::new(library)),
             catalog: Arc::new(Mutex::new(catalog)),
             session_cache: Arc::new(Mutex::new(SessionPlaylistCache::default())),
             music_ui_lock: Arc::new(Mutex::new(())),
@@ -170,7 +170,7 @@ impl SyncEngine {
             prefetch_gen: Arc::new(AtomicU64::new(0)),
             stage_gen: Arc::new(AtomicU64::new(0)),
             live_resolving: Arc::new(AtomicBool::new(false)),
-            prefetch_sem: Arc::new(Semaphore::new(4)),
+            prefetch_sem: Arc::new(Semaphore::new(2)),
             prefetched_keys: HashSet::new(),
             enabled: true,
             prompted_ax: false,
@@ -181,6 +181,14 @@ impl SyncEngine {
             last_track_start_at: now - Duration::from_secs(10),
             inflight: None,
         }
+    }
+
+    pub async fn refresh_library(&self) -> Result<usize, String> {
+        let fresh = LibraryIndex::load_from_music_app().await?;
+        let count = fresh.len();
+        let mut guard = self.library.write().await;
+        *guard = fresh;
+        Ok(count)
     }
 
     pub fn mark_ax_prompted(&mut self) {
@@ -223,9 +231,9 @@ impl SyncEngine {
         }
     }
 
-    /// Resolves visible/search tracks 4-at-a-time concurrently, then quietly pre-stages
+    /// Resolves visible/search tracks 2-at-a-time concurrently, then quietly pre-stages
     /// up to 6 upcoming non-library tracks into zzzSpotAppleCache behind Chrome.
-    fn start_prefetch(&mut self, tracks: Vec<PrefetchTrack>) {
+    async fn start_prefetch(&mut self, tracks: Vec<PrefetchTrack>) {
         if tracks.is_empty() {
             return;
         }
@@ -233,31 +241,35 @@ impl SyncEngine {
         let mut pending = Vec::new();
         let mut cached_rechecks = 0usize;
 
-        for t in tracks {
-            if t.title.trim().is_empty() {
-                continue;
-            }
-            if self
-                .library
-                .find_best_match(&t.title, &t.artist, t.album.as_deref(), t.duration_ms)
-                .is_some()
-            {
-                continue;
-            }
-            let key = t
-                .track_id
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{}|{}", normalize_title(&t.title), normalize_title(&t.artist)));
-            if self.prefetched_keys.insert(key) {
-                pending.push(t);
-            } else if cached_rechecks < 6 {
-                // Already cached URL from an earlier scroll/search — still eligible for zzz pre-staging
-                cached_rechecks += 1;
-                pending.push(t);
-            }
-            if pending.len() >= 16 {
-                break;
+        {
+            let lib_guard = self.library.read().await;
+            for t in tracks {
+                if t.title.trim().is_empty() {
+                    continue;
+                }
+                if lib_guard
+                    .find_best_match(&t.title, &t.artist, t.album.as_deref(), t.duration_ms)
+                    .is_some()
+                {
+                    continue;
+                }
+                let key = t
+                    .track_id
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        format!("{}|{}", normalize_title(&t.title), normalize_title(&t.artist))
+                    });
+                if self.prefetched_keys.insert(key) {
+                    pending.push(t);
+                } else if cached_rechecks < 6 {
+                    // Already cached URL from an earlier scroll/search — still eligible for zzz pre-staging
+                    cached_rechecks += 1;
+                    pending.push(t);
+                }
+                if pending.len() >= 16 {
+                    break;
+                }
             }
         }
         if self.prefetched_keys.len() > 3000 {
@@ -413,7 +425,7 @@ impl SyncEngine {
         }
 
         if ev.kind == EventKind::Prefetch {
-            self.start_prefetch(ev.prefetch);
+            self.start_prefetch(ev.prefetch).await;
             return;
         }
 
@@ -453,13 +465,17 @@ impl SyncEngine {
             }
             let my_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
-            let need_ax_prompt = !self.config.headless_probe
+            let need_ax_prompt = if !self.config.headless_probe
                 && !self.prompted_ax
-                && self
-                    .library
+                && !ax::is_process_trusted()
+            {
+                let lib_guard = self.library.read().await;
+                lib_guard
                     .find_best_match(&ev.title, &ev.artist, ev.album.as_deref(), ev.duration_ms)
                     .is_none()
-                && !ax::is_process_trusted();
+            } else {
+                false
+            };
             if need_ax_prompt {
                 self.prompted_ax = true;
                 menubar::show_accessibility_guide();
@@ -584,9 +600,16 @@ async fn stage_one_track(
 
     let title_for_ax = cat_match.track_name.clone();
     let artist_for_ax = cat_match.artist_name.clone();
+    let duration_for_ax = cat_match.duration_ms;
     let gen_for_ax = Arc::clone(stage_gen);
     let ax_res = tokio::task::spawn_blocking(move || {
-        ax::stage_catalog_track_blocking(&title_for_ax, &artist_for_ax, &gen_for_ax, my_sgen)
+        ax::stage_catalog_track_blocking(
+            &title_for_ax,
+            &artist_for_ax,
+            duration_for_ax,
+            &gen_for_ax,
+            my_sgen,
+        )
     })
     .await;
 
@@ -631,7 +654,7 @@ async fn sync_new_track(
     ev: SpotifyEvent,
     event_received_at: Instant,
     is_initial_sync: bool,
-    library: Arc<LibraryIndex>,
+    library: Arc<RwLock<LibraryIndex>>,
     catalog: Arc<Mutex<CatalogResolver>>,
     session_cache: Arc<Mutex<SessionPlaylistCache>>,
     music_ui_lock: Arc<Mutex<()>>,
@@ -662,12 +685,13 @@ async fn sync_new_track(
     }
 
     // 1. Personal Apple Music library match (~20-35ms, zero UI)
-    if let Some((lib_track, score)) = library.find_best_match(
-        &ev.title,
-        &ev.artist,
-        ev.album.as_deref(),
-        ev.duration_ms,
-    ) {
+    let lib_hit = {
+        let lib_guard = library.read().await;
+        lib_guard
+            .find_best_match(&ev.title, &ev.artist, ev.album.as_deref(), ev.duration_ms)
+            .map(|(t, score)| (t.clone(), score))
+    };
+    if let Some((lib_track, score)) = lib_hit {
         match applescript::play_library_track(&lib_track.persistent_id).await {
             Ok(()) => {
                 finish_playback_state(&ev, &lib_track.name, &lib_track.artist).await;
@@ -709,6 +733,9 @@ async fn sync_new_track(
             return;
         }
     }
+
+    // Preempt any active background pre-staging immediately for live non-library clicks.
+    stage_gen.fetch_add(1, Ordering::AcqRel);
 
     // 3. Fast cache check + priority lock-free remote lookup against Apple Music / iTunes
     let cached = {
@@ -798,7 +825,7 @@ async fn sync_new_track(
 
     // Do NOT jump Music.app silently to an album page if Accessibility is not granted yet.
     if !ax::is_process_trusted() {
-        menubar::set_status("⚠ Enable Accessibility (- then + SpotApple.app)", true);
+        menubar::set_status(menubar::accessibility_needed_status(), true);
         log::error(&format!(
             "[ERR] Accessibility not granted yet — skipped opening album for '{}'",
             cat_match.track_name
@@ -828,11 +855,13 @@ async fn sync_new_track(
 
     let title_for_ax = cat_match.track_name.clone();
     let artist_for_ax = cat_match.artist_name.clone();
+    let duration_for_ax = ev.duration_ms.max(cat_match.duration_ms);
     let gen_for_ax = Arc::clone(&active_gen);
     let ax_res = tokio::task::spawn_blocking(move || {
         ax::trigger_catalog_play_blocking(
             &title_for_ax,
             &artist_for_ax,
+            duration_for_ax,
             music_already_active,
             &gen_for_ax,
             my_gen,
@@ -892,7 +921,7 @@ async fn sync_new_track(
         }
         Ok(Err(ax::AxPlayError::Cancelled)) => return,
         Ok(Err(ax::AxPlayError::NotTrusted)) => {
-            menubar::set_status("⚠ Enable Accessibility (- then + SpotApple.app)", true);
+            menubar::set_status(menubar::accessibility_needed_status(), true);
             log::error("[ERR] Accessibility permission not granted for SpotApple");
             return;
         }

@@ -1,5 +1,11 @@
 # Changelog
 
+## alpha5.0 (2026-11-27)
+
+- **Persistent Local Code Signing (No More CDHash TCC Re-Grants):** Updated `scripts/build_app.sh` to auto-bootstrap and reuse a persistent local Code Signing certificate (`SpotApple Local Signing` in `login.keychain-db`, or `SPOTAPPLE_SIGN_IDENTITY` override, with `--ad-hoc` fallback). Designated Requirements stay pinned to `identifier "com.spotapple.app" and certificate leaf = H"..."` across rebuilds instead of volatile per-build `CDHash`es.
+- **Hardened, Locale-Resilient `Music.app` Accessibility (`ax.rs`):** Replaced English-only & fixed-depth `AXTable` assumptions with `AXIdentifier`-first discovery (`trackTable`, `actionButton`, `favoriteBtn`, `secondaryLine`, `trackNumber`, `play`), multi-container (`AXRows` / `AXTable` / `AXList` / `AXGroup`) fallback up to depth 14, disc-divider filtering so single-track releases always fast-click header `play`, track duration disambiguation, `AXShowMenu` fallback, recursive popup/submenu expansion, and unbounded `CFString` reads.
+- **Signing-Aware Accessibility Prompt & Live Library Refresh:** Added runtime `SecCodeCopySelf` / `SecCodeCopyDesignatedRequirement` inspection in `menubar.m` so the Accessibility guide reflects whether the running build is cert-pinned or ad-hoc, plus a **Refresh Apple Music Library** menu action and immediate catalog preemption + iTunes HTTP 403 storefront web fallback.
+
 ## alpha4.0 (2026-11-27)
 
 - **Background `zzzSpotAppleCache` Pre-Staging:** Added silent background staging (`ax::stage_catalog_track_blocking`, `music_ui_lock`, `stage_gen`, and `spotapple_is_music_frontmost`) that pre-populates up to `6` upcoming non-library tracks from the current playlist/search into `zzzSpotAppleCache` while `Music.app` stays in the background, turning subsequent clicks from `2–4s` into `~8–35ms` direct AppleScript playback.

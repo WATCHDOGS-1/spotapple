@@ -9,6 +9,7 @@ pub enum UiCommand {
     OpenMusic,
     GrantAccessibility,
     AccessibilityGranted,
+    RefreshLibrary,
     Quit,
 }
 
@@ -20,6 +21,7 @@ extern "C" {
     fn spotapple_prompt_accessibility() -> bool;
     fn spotapple_open_accessibility_settings();
     fn spotapple_show_accessibility_guide();
+    fn spotapple_is_adhoc_signed() -> bool;
     fn spotapple_terminate();
     fn spotapple_activate_pid(pid: i32);
 }
@@ -32,6 +34,7 @@ extern "C" fn on_menu_action(action: i32) {
         4 => UiCommand::Quit,
         5 => UiCommand::GrantAccessibility,
         6 => UiCommand::AccessibilityGranted,
+        7 => UiCommand::RefreshLibrary,
         _ => return,
     };
     if let Some(tx) = CMD_TX.get() {
@@ -60,6 +63,18 @@ pub fn open_accessibility_settings() {
 
 pub fn show_accessibility_guide() {
     unsafe { spotapple_show_accessibility_guide() };
+}
+
+pub fn is_adhoc_signed() -> bool {
+    unsafe { spotapple_is_adhoc_signed() }
+}
+
+pub fn accessibility_needed_status() -> &'static str {
+    if is_adhoc_signed() {
+        "⚠ Enable Accessibility (- then + SpotApple.app)"
+    } else {
+        "⚠ Enable Accessibility once in System Settings"
+    }
 }
 
 pub fn terminate_app() {

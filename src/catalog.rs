@@ -55,7 +55,7 @@ impl CatalogResolver {
             .pool_idle_timeout(Duration::from_secs(120))
             .tcp_nodelay(true)
             .timeout(Duration::from_secs(4))
-            .user_agent("SpotApple/0.4.0")
+            .user_agent("SpotApple/0.5.0")
             .build()
             .expect("HTTP client initialization failed");
 
@@ -193,7 +193,7 @@ pub async fn resolve_remote(
     };
 
     // Fast path: cleaned title + primary artist (limit=25 handles crowded common titles).
-    let mut best = search_itunes(
+    let primary_res = search_itunes(
         client,
         country,
         &clean_query,
@@ -202,14 +202,23 @@ pub async fn resolve_remote(
         album,
         duration_ms,
     )
-    .await?;
+    .await;
+
+    let mut primary_err: Option<String> = None;
+    let mut best = match primary_res {
+        Ok(m) => m,
+        Err(e) => {
+            primary_err = Some(e);
+            None
+        }
+    };
 
     if best.as_ref().is_some_and(|m| m.score >= 0.84) {
         return Ok(best);
     }
 
     // Fallback tier: try raw query, title-only (catches swapped co-artists / aliases),
-    // and Apple Music storefront web search (catches brand-new / unknown releases) in parallel.
+    // and Apple Music storefront web search (catches brand-new releases & iTunes API 403 rate limits) in parallel.
     let raw_diff = !raw_query.is_empty() && raw_query.to_ascii_lowercase() != clean_query.to_ascii_lowercase();
     let title_only = if clean_title.is_empty() {
         title.trim().to_string()
@@ -218,7 +227,7 @@ pub async fn resolve_remote(
     };
 
     let raw_fut = async {
-        if raw_diff {
+        if raw_diff && primary_err.is_none() {
             search_itunes(client, country, &raw_query, title, artist, album, duration_ms)
                 .await
                 .ok()
@@ -228,7 +237,7 @@ pub async fn resolve_remote(
         }
     };
     let title_only_fut = async {
-        if !primary_artist.is_empty() && !title_only.is_empty() {
+        if !primary_artist.is_empty() && !title_only.is_empty() && primary_err.is_none() {
             search_itunes(client, country, &title_only, title, artist, album, duration_ms)
                 .await
                 .ok()
@@ -259,6 +268,8 @@ pub async fn resolve_remote(
         if found.score >= 0.64 {
             return Ok(Some(found));
         }
+    } else if let Some(err) = primary_err {
+        return Err(err);
     }
 
     Ok(None)

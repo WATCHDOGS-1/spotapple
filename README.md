@@ -4,13 +4,13 @@
   <p><strong>UMMM I LIKE APPLE MUSIC AUDIO QUAL AND SPOTIFYS ALGO SO WHY DONT I COMBINED BOTH</strong></p>
 </div>
 
-SpotApple (`v0.4.0` / `alpha4.0`) turns that exact thought into a fast native macOS menu bar app built in Rust and Objective-C/AppKit. It opens a muted, ad-blocked Chrome `--app` window running `open.spotify.com` for Spotify's algorithm, search, and playlists, and mirrors playback live into Apple's native `Music.app` in lossless & Hi-Res audio.
+SpotApple (`v0.5.0` / `alpha5.0`) turns that exact thought into a fast native macOS menu bar app built in Rust and Objective-C/AppKit. It opens a muted, ad-blocked Chrome `--app` window running `open.spotify.com` for Spotify's algorithm, search, and playlists, and mirrors playback live into Apple's native `Music.app` in lossless & Hi-Res audio.
 
 ---
 
 ## Platform Support & Roadmap
 
-- **macOS (`macOS 13.0+`):** Available now (`v0.4.0` / `alpha4.0`).
+- **macOS (`macOS 13.0+`):** Available now (`v0.5.0` / `alpha5.0`).
 - **Windows (`Windows 10 / 11`):** **Coming soon** — a native Windows edition is on the roadmap and will drop soon, bringing the same muted Spotify Web controller + CDP ad-blocking synced directly to the native Apple Music app on Windows.
 
 ---
@@ -27,6 +27,9 @@ Before using SpotApple for daily listening, **transfer your existing playlists f
 ## Features
 
 - **Native Apple Music Playback (`Music.app`):** Streams matching songs in lossless/Hi-Res directly from your Apple Music library or the Apple Music catalog.
+- **Persistent Local Code Signing (`v0.5.0`):** `build_app.sh` automatically creates and reuses a local `SpotApple Local Signing` certificate in your Login Keychain (`identifier "com.spotapple.app" and certificate leaf = ...`) instead of ephemeral ad-hoc `CDHash`es—so Accessibility & Automation permissions survive future rebuilds without re-adding the app.
+- **Hardened `Music.app` Accessibility Engine (`v0.5.0`):** Prioritizes locale-independent `AXIdentifier`s (`trackTable`, `actionButton`, `favoriteBtn`, `secondaryLine`, `play`), multi-container (`AXTable` / `AXList` / `AXRows`) traversal, disc-divider filtering for singles, duration disambiguation, `AXShowMenu` fallback, and recursive `Add to Playlist` submenu expansion.
+- **Live Library Refresh & Rate-Limit Resilience (`v0.5.0`):** Includes a **Refresh Apple Music Library** menu bar action to pick up newly added Apple Music tracks immediately without restarting, plus throttled prefetch concurrency and `music.apple.com` storefront web fallback when `itunes.apple.com` returns HTTP 403.
 - **Background `zzzSpotAppleCache` Pre-Staging:** Resolves viewport-visible Spotify playlist and search tracks concurrently (`window.fetch` Pathfinder hook + `100ms` DOM observer) and silently pre-stages upcoming non-library tracks into a hidden-at-bottom temporary playlist (`zzzSpotAppleCache`) while `Music.app` is in the background. Clicking a pre-staged track dispatches playback in `~8–35ms` IPC instead of opening album pages (`2–5s`).
 - **Preemptive Sync Engine:** Live clicks preempt background HTTP prefetch (`live_resolving`) and background UI staging (`stage_gen`) within `12ms` so Apple Music responds immediately to whatever song you clicked last.
 - **Zero-Rubberband Seek & Track Sync:** Ignores phantom `<audio>.seeked` / buffer-recovery jumps from the muted Chrome player, snapping `Music.app` only on explicit user scrubs (`pointerdown` / `pointerup` / arrow keys) using exact CSS progress-bar fractions.
@@ -78,7 +81,9 @@ cd spotapple
 ./scripts/build_app.sh
 ```
 
-`build_app.sh` runs unit tests (`cargo test`), compiles the release binary (`cargo build --release`), bundles `/Applications/SpotApple.app`, and applies an ad-hoc signature (`codesign --force --deep -s -`).
+`build_app.sh` runs unit tests (`cargo test`), compiles the release binary (`cargo build --release`), bundles `/Applications/SpotApple.app`, and signs it with a persistent local Code Signing certificate (`SpotApple Local Signing` in your Login Keychain, auto-created once if missing).
+
+Unlike ad-hoc signing (`codesign -s -`), a persistent local certificate pins TCC permissions to `identifier "com.spotapple.app" and certificate leaf = H"..."` instead of each build's ephemeral `CDHash`, so **Accessibility and Automation permissions survive future rebuilds without re-adding the app**.
 
 Launch SpotApple from **Applications** or Spotlight (do not open `SpotifyWebProfile` manually). Sign into Spotify once inside SpotApple's Chrome window.
 
@@ -86,12 +91,11 @@ Launch SpotApple from **Applications** or Spotlight (do not open `SpotifyWebProf
 
 ## Accessibility Permission (One-Time Setup)
 
-Clicking non-library tracks or pre-staging them into `zzzSpotAppleCache` requires macOS Accessibility permission so SpotApple can read `Music.app` track rows and press `Play` / `More -> zzzSpotAppleCache`.
+Playing or pre-staging brand-new non-library catalog tracks inside `Music.app` still uses macOS Accessibility (Apple does not expose a public AppleScript, URL-autoplay, or free MusicKit API to start un-library catalog playback inside `Music.app`), while existing Apple Music library tracks and already-staged `zzzSpotAppleCache` tracks play directly via `NSAppleScript` without touching the UI.
 
-Because ad-hoc builds pin TCC permissions to each build's `CDHash`:
 1. Open **System Settings → Privacy & Security → Accessibility**.
-2. If an older **SpotApple** entry is listed, select it and click **`−`** to remove it.
-3. Click **`+`** and add `/Applications/SpotApple.app`.
+2. Enable **SpotApple** (or click **`+`** to add `/Applications/SpotApple.app`).
+3. If you are upgrading from an older **ad-hoc** build, select the old **SpotApple** entry, click **`−`** to remove it, and add `/Applications/SpotApple.app` once — all subsequent `./scripts/build_app.sh` rebuilds reuse the same signing certificate and preserve this grant automatically.
 
 SpotApple polls `AXIsProcessTrusted()` automatically and dismisses its floating setup window as soon as permission is active.
 
@@ -118,6 +122,6 @@ Local files stored outside the repository:
 
 ## Documentation
 
-- [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha4.0`)
-- [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — OS/latency boundaries and ad-hoc signing notes
+- [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha5.0`)
+- [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — OS/latency boundaries and local signing notes
 - [LICENSE](LICENSE) — MIT License

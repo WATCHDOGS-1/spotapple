@@ -47,7 +47,7 @@ fn main() {
 }
 
 async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>) {
-    log::info(&format!("SpotApple v0.4.0 | storefront={}", cfg.country));
+    log::info(&format!("SpotApple v0.5.0 | storefront={}", cfg.country));
     menubar::set_status("Starting Apple Music & Spotify...", true);
 
     applescript::ensure_music_launched_background().await;
@@ -118,7 +118,7 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
     let mut engine = SyncEngine::new(cfg.clone(), library, catalog);
     if !cfg.headless_probe && !ax::is_process_trusted() {
         log::info("[WARN] Accessibility permission needed (enable SpotApple in System Settings)");
-        menubar::set_status("⚠ Enable Accessibility (- then + SpotApple.app)", true);
+        menubar::set_status(menubar::accessibility_needed_status(), true);
         let _ = menubar::prompt_accessibility();
         menubar::show_accessibility_guide();
         engine.mark_ax_prompted();
@@ -162,6 +162,19 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
                     UiCommand::AccessibilityGranted => {
                         log::info("[INIT] Accessibility permission granted!");
                         menubar::set_status("Connected — Accessibility ready", true);
+                    }
+                    UiCommand::RefreshLibrary => {
+                        menubar::set_status("Refreshing Apple Music library...", true);
+                        match engine.refresh_library().await {
+                            Ok(count) => {
+                                log::info(&format!("[INIT] Refreshed {count} Apple Music library tracks"));
+                                menubar::set_status(&format!("Library refreshed ({count} tracks)"), true);
+                            }
+                            Err(e) => {
+                                log::error(&format!("[WARN] Failed to refresh Music.app library: {e}"));
+                                menubar::set_status("Library refresh failed", true);
+                            }
+                        }
                     }
                     UiCommand::Quit => {
                         log::info("[EXIT] Shutting down SpotApple...");
