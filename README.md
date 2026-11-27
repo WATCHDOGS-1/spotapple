@@ -1,2 +1,113 @@
-# spotapple
-UMMM I LIKE APPLE MUSIC AUDIO QUAL AND SPOTIFYS ALGO SO WHY DONT I COMBINED BOTH
+# SpotApple
+
+**Use Spotify Web's search, playlists, and recommendations — while Apple Music plays every song natively on macOS.**
+
+SpotApple (`v0.4.0` / `alpha4.0`) is a native macOS menu bar application built in Rust and Objective-C/AppKit. It opens a muted, ad-blocked Chrome `--app` window running `open.spotify.com` as your controller and mirrors track changes, play/pause, and user scrubber seeks straight into Apple's native `Music.app`.
+
+---
+
+## Recommended First Step: Transfer Your Playlists
+
+Before using SpotApple for daily listening, **transfer your existing playlists from Spotify into Apple Music using Apple Music's native import/transfer feature** (and vice versa if you already curate playlists in Apple Music and want Spotify's recommendations, mixes, and search in sync):
+
+- **Why it makes playback much faster:** SpotApple indexes your entire Apple Music library (`library playlist 1`) in memory at startup. Any existing track already in your Apple Music library matches locally and starts playing directly by `persistent ID` via `NSAppleScript` in `~20–50ms`—no catalog search, no Accessibility UI navigation, and no waiting for background pre-staging.
+- **Keep both libraries aligned:** Importing your Spotify playlists into Apple Music (and syncing Apple Music playlists back to Spotify if needed) ensures your existing songs play near-instantly right away, while `zzzSpotAppleCache` handles brand-new discoveries seamlessly in the background.
+
+---
+
+## Features
+
+- **Native Apple Music Playback (`Music.app`):** Streams matching songs in lossless/Hi-Res directly from your Apple Music library or the Apple Music catalog.
+- **Background `zzzSpotAppleCache` Pre-Staging:** Resolves viewport-visible Spotify playlist and search tracks concurrently (`window.fetch` Pathfinder hook + `100ms` DOM observer) and silently pre-stages upcoming non-library tracks into a hidden-at-bottom temporary playlist (`zzzSpotAppleCache`) while `Music.app` is in the background. Clicking a pre-staged track dispatches playback in `~8–35ms` IPC instead of opening album pages (`2–5s`).
+- **Preemptive Sync Engine:** Live clicks preempt background HTTP prefetch (`live_resolving`) and background UI staging (`stage_gen`) within `12ms` so Apple Music responds immediately to whatever song you clicked last.
+- **Zero-Rubberband Seek & Track Sync:** Ignores phantom `<audio>.seeked` / buffer-recovery jumps from the muted Chrome player, snapping `Music.app` only on explicit user scrubs (`pointerdown` / `pointerup` / arrow keys) using exact CSS progress-bar fractions.
+- **Isolated Chrome + Built-In Ad-Blocking:** Launches Google Chrome (`SpotifyWebProfile`, `--mute-audio`, never Brave) with 22 Chrome DevTools Protocol (`Network.setBlockedURLs`) URL blocks for Spotify/ad-tech domains and cosmetic ad-slot hiding.
+- **Automatic Cleanup:** Creates and clears temporary entries in `zzzSpotAppleCache` on startup and clean quit (removing non-favorited temporary library additions tracked in `temp_playlist_pids.json`).
+
+---
+
+## How Latency Works
+
+| Playback Path | IPC Dispatch Time | What Happens |
+| --- | --- | --- |
+| **Apple Music Library Match** | `~20–50ms` | Matched locally in memory (`by_norm_title` + duration/artist scoring) and played directly via `NSAppleScript` by `persistent ID`. |
+| **Pre-Staged Catalog Track (`zzzSpotAppleCache`)** | `~8–35ms` | Already resolved & staged in background behind Chrome; plays directly by `persistent ID` with zero UI navigation. |
+| **Cold Un-Staged Catalog Track** | `~2–5s` | Resolves against public `itunes.apple.com` / `music.apple.com`, opens `music://music.apple.com/...`, triggers row/menu playback via macOS Accessibility, and caches the PID for instant repeat play. |
+
+> **OS Note:** Apple `Music.app` does not expose a sub-millisecond programmatic API. Direct Apple Events (`NSAppleScript`) dispatch takes `~8–35ms`, followed by macOS HLS codec/network buffer startup (`~250–500ms`) inside `Music.app`. See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for details.
+
+---
+
+## Privacy & Security
+
+- **Local-First Architecture:** Your Apple Music library index (`osascript` JXA in-memory only), Spotify Chrome session (`~/Library/Application Support/SpotApple/SpotifyWebProfile`), match cache (`catalog_cache.json`), and logs stay strictly on your Mac. SpotApple includes no telemetry, analytics, or third-party backend servers.
+- **Network Destinations:**
+  - `open.spotify.com` (inside Chrome's isolated app profile)
+  - Public `https://itunes.apple.com/search`, `https://itunes.apple.com/lookup`, and `https://music.apple.com/.../search` over TLS (`rustls`)
+  - Localhost-only Chrome DevTools WebSocket (`127.0.0.1:<ephemeral_port>`)
+- **Hardened Input & Origin Guards:**
+  - Observer script execution is restricted to `*.spotify.com` origins in normal mode.
+  - Apple Music catalog URLs are strictly validated against `music://music.apple.com/` and `music://itunes.apple.com/` schemes before `open location`.
+  - AppleScript strings strip control characters and escape quotes/backslashes; persistent IDs are strictly sanitized before interpolation.
+
+---
+
+## Requirements
+
+- **macOS 13.0+**
+- **Apple Music (`Music.app`)** signed in with an active subscription
+- **Google Chrome** installed (used for Spotify Web DRM + CDP control; falls back to Microsoft Edge if Chrome is absent)
+- **Building from source:** Xcode Command Line Tools (`xcode-select --install`) and Rust (`cargo`)
+
+---
+
+## Build & Install
+
+```bash
+git clone https://github.com/WATCHDOGS-1/spotapple.git
+cd spotapple
+./scripts/build_app.sh
+```
+
+`build_app.sh` runs unit tests (`cargo test`), compiles the release binary (`cargo build --release`), bundles `/Applications/SpotApple.app`, and applies an ad-hoc signature (`codesign --force --deep -s -`).
+
+Launch SpotApple from **Applications** or Spotlight (do not open `SpotifyWebProfile` manually). Sign into Spotify once inside SpotApple's Chrome window.
+
+---
+
+## Accessibility Permission (One-Time Setup)
+
+Clicking non-library tracks or pre-staging them into `zzzSpotAppleCache` requires macOS Accessibility permission so SpotApple can read `Music.app` track rows and press `Play` / `More -> zzzSpotAppleCache`.
+
+Because ad-hoc builds pin TCC permissions to each build's `CDHash`:
+1. Open **System Settings → Privacy & Security → Accessibility**.
+2. If an older **SpotApple** entry is listed, select it and click **`−`** to remove it.
+3. Click **`+`** and add `/Applications/SpotApple.app`.
+
+SpotApple polls `AXIsProcessTrusted()` automatically and dismisses its floating setup window as soon as permission is active.
+
+---
+
+## CLI Options & Local Storage
+
+When running the binary directly:
+
+```text
+spotapple [OPTIONS]
+  -c, --country <CODE>    Apple Music 2-letter storefront (auto-detected from macOS locale)
+  -d, --drift <SECS>      User scrub delta threshold in seconds (default: 1.6)
+  -v, --verbose           Verbose event/search logging
+  -h, --help              Show help
+```
+
+Local files stored outside the repository:
+- Chrome profile: `~/Library/Application Support/SpotApple/SpotifyWebProfile`
+- Catalog URL cache & staged PIDs: `~/Library/Caches/SpotApple/catalog_cache.json`, `~/Library/Caches/SpotApple/temp_playlist_pids.json`
+- Rotating log (2 MB cap): `~/Library/Logs/SpotApple/spotapple.log`
+
+---
+
+## Documentation
+
+- [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha4.0`)
+- [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — OS/latency boundaries and ad-hoc signing notes

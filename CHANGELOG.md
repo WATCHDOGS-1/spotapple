@@ -1,0 +1,25 @@
+# Changelog
+
+## alpha4.0 (2026-11-27)
+
+- **Background `zzzSpotAppleCache` Pre-Staging:** Added silent background staging (`ax::stage_catalog_track_blocking`, `music_ui_lock`, `stage_gen`, and `spotapple_is_music_frontmost`) that pre-populates up to `6` upcoming non-library tracks from the current playlist/search into `zzzSpotAppleCache` while `Music.app` stays in the background, turning subsequent clicks from `2–4s` into `~8–35ms` direct AppleScript playback.
+- **Viewport-First Prefetch Ordering & Priority Gate:** Sorted currently visible Spotify rows ahead of offscreen rows in `collectAndSendPrefetch`, lowered DOM prefetch debounce to `100–120ms`, and added `live_resolving` gating so background HTTP workers yield to urgent live track resolution.
+- **Non-Play Temp Playlist Finder:** Split `find_temp_playlist_recent` (scanning the last 8 items without starting playback) from `find_and_play_temp_playlist_recent` for clean background staging.
+
+## alpha3.0 (2026-11-27)
+
+- **Eliminated Phantom / Backwards Seek Rubberbanding:** Removed `pastTrackStart` `<audio>.seeked` trigger and stopped overwriting UI scrubber positions with stale `<audio>.currentTime`. Now reads exact CSS `--progress-bar-transform` percentage, snapshots pre-scrub position at `pointerdown`, tracks document-wide `pointerup` drags, filters end-of-track jumps (`duration - 2.5s`), and debounces duplicate seeks in `SyncEngine`.
+- **Spotify Pathfinder `fetch` Interceptor + Playlist DOM Fix:** Updated `extractTrackFromRow` for Spotify's current `[aria-colindex="2"]` / `[data-encore-id="text"]` playlist rows (plus `album` extraction) and wrapped `window.fetch` to extract tracks directly from Search/Playlist/Album API responses before DOM render.
+- **Parallel Latest-Wins Prefetch & HTTP/2 Warmup:** Replaced the serial prefetch loop with a generation-cancelled 4-worker concurrent prefetcher (`prefetch_gen` + `Semaphore(4)`) plus startup `itunes.apple.com` connection warmup (`spawn_warmup`), fast `0.84` threshold short-circuiting, and tighter `12ms`/`25ms` AX/AppleScript polling.
+- **Accessibility Watcher & Setup Panel:** Prevented silent `open_catalog_url` album jumps when Accessibility is revoked on rebuilds; added a floating non-blocking setup guide (`-` remove old entry, `+` add `SpotApple.app`) paired with a 1.2s `NSTimer` polling `AXIsProcessTrusted()` to auto-dismiss and activate once granted.
+
+## alpha2.0 (2026-11-27)
+
+- **Resolved Rubberbanding & Restarts:** Eliminated periodic background drift-seeks and startup `align_position_when_ready` snaps; added `TrackKey::primary_artist` + JS `isSameTrack` guard so transient Spotify DOM/ID flickers never restart `Music.app`.
+- **Reverted Brave Launcher & Added Chrome CDP Ad-Blocking:** Launches Google Chrome (`SpotifyWebProfile`) exclusively (no Brave Browser window), enforcing 22 `Network.setBlockedURLs` ad/tracker blocks + cosmetic CSS ad-slot hiding directly over CDP.
+- **Fixed `"Opens Album Doesn't Play Song"` Bug:** Stopped relying on `More -> Play Next` when `Music.app` is `stopped`; lowered `More` `AXPress` timeout from `0.25s` to `0.08s`, restored `collect_texts` depth `6`, and added direct `zzzSpotAppleCache` playlist insertion + `play` + session caching.
+- **Temporary Apple Music Playlist Lifecycle:** Creates and clears `zzzSpotAppleCache` on open and shutdown, cleaning up non-favourited temporary catalog track additions tracked in `temp_playlist_pids.json`.
+
+## alpha1.0 (2026-11-27)
+
+- Initial standalone macOS `.app` release (`SpotApple.app`).

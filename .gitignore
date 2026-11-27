@@ -1,0 +1,9 @@
+target/
+releases/
+.DS_Store
+*.swp
+*.log
+*.pem
+*.key
+.env
+*Profile*/
