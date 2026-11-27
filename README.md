@@ -1,8 +1,17 @@
-# SpotApple
+<div align="center">
+  <img src="assets/logo.png" width="128" height="128" alt="SpotApple Logo" />
+  <h1>SpotApple</h1>
+  <p><strong>Spotify's search, playlists & discovery algorithm + Apple Music's lossless audio — seamlessly combined.</strong></p>
+</div>
 
-**Use Spotify Web's search, playlists, and recommendations — while Apple Music plays every song natively on macOS.**
+SpotApple (`v0.4.0` / `alpha4.0`) is a fast, native macOS menu bar application built in Rust and Objective-C/AppKit. It launches a muted, ad-blocked Chrome `--app` window running `open.spotify.com` as your UI/recommendation engine and mirrors track changes, play/pause, and user scrubber seeks straight into Apple's native `Music.app` for bit-accurate lossless & Hi-Res playback.
 
-SpotApple (`v0.4.0` / `alpha4.0`) is a native macOS menu bar application built in Rust and Objective-C/AppKit. It opens a muted, ad-blocked Chrome `--app` window running `open.spotify.com` as your controller and mirrors track changes, play/pause, and user scrubber seeks straight into Apple's native `Music.app`.
+---
+
+## Platform Support & Roadmap
+
+- **macOS (`macOS 13.0+`):** Available now (`v0.4.0` / `alpha4.0`).
+- **Windows (`Windows 10 / 11`):** **Coming soon** — a native Windows edition is on the roadmap and will drop soon, bringing the same muted Spotify Web controller + CDP ad-blocking synced directly to the native Apple Music app on Windows.
 
 ---
 
@@ -111,3 +120,4 @@ Local files stored outside the repository:
 
 - [CHANGELOG.md](CHANGELOG.md) — Release notes (`alpha4.0`)
 - [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — OS/latency boundaries and ad-hoc signing notes
+- [LICENSE](LICENSE) — MIT License
