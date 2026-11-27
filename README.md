@@ -33,7 +33,7 @@ Before using SpotApple for daily listening, **transfer your existing playlists f
 - **Live Library Refresh & `--keep-staged` Mode (`v0.5.x`):** Includes a **Refresh Apple Music Library** menu bar action to pick up newly added Apple Music tracks immediately without restarting, throttled prefetch concurrency with `music.apple.com` storefront fallback on iTunes HTTP 403, and optional `--keep-staged` (`SPOTAPPLE_KEEP_STAGED=1`) to reuse `zzzSpotAppleCache` across restarts with zero Accessibility UI clicks.
 - **Background `zzzSpotAppleCache` Pre-Staging:** Resolves visible Spotify playlist/search rows via a lightweight `100ms` semantic DOM observer and silently pre-stages upcoming non-library tracks into `zzzSpotAppleCache` while `Music.app` stays in the background (`~8–35ms` playback dispatch on click instead of `2–5s`).
 - **Preemptive Sync Engine:** Live clicks preempt background HTTP prefetch (`live_resolving`) and background UI staging (`stage_gen`) within `12ms` so Apple Music responds immediately to whatever song you clicked last.
-- **Zero-Rubberband Seek & Track Sync:** Ignores phantom `<audio>.seeked` / buffer-recovery jumps from the muted Chrome player, snapping `Music.app` only on explicit user scrubs (`pointerdown` / `pointerup` / arrow keys).
+- **Zero-Rubberband Seek & Track Sync:** Ignores phantom `<audio>.seeked` / buffer-recovery jumps from the muted Chrome player, snapping `Music.app` only on explicit user scrubs (`pointerdown` / `pointerup` / arrow keys) using W3C `MediaSession` position state and exact progress-bar fractions.
 - **Isolated Chrome Profile & Clean Ad Handling:** Launches Google Chrome (`SpotifyWebProfile`, `--mute-audio`) cleanly without modifying network traffic; automatically pauses `Music.app` during Spotify Free ads and resumes when your next song starts.
 - **Automatic Cleanup (Default):** Creates and clears temporary entries in `zzzSpotAppleCache` on startup and clean quit (removing non-favorited temporary library additions tracked in `temp_playlist_pids.json`), unless `--keep-staged` is enabled.
 
@@ -61,13 +61,13 @@ If you want to add custom local ad-blocking or browser extensions to your own pr
 
 ## Privacy & Security
 
-- **Local-First Architecture:** Your Apple Music library index (`osascript` JXA in-memory only), Spotify Chrome session (`~/Library/Application Support/SpotApple/SpotifyWebProfile`), match cache (`catalog_cache.json`), and logs stay strictly on your Mac. SpotApple includes no telemetry, analytics, or third-party backend servers.
+- **Local-First Architecture:** Your Apple Music library index (`osascript` JXA in-memory only), Spotify Chrome session (`~/Library/Application Support/SpotApple/SpotifyWebProfile`), match cache (`catalog_cache.json`), and logs stay strictly on your Mac. SpotApple does not block or intercept network requests in Chrome, and includes no telemetry, analytics, or third-party backend servers.
 - **Network Destinations:**
   - `open.spotify.com` (inside Chrome's isolated app profile)
   - Public `https://itunes.apple.com/search`, `https://itunes.apple.com/lookup`, and `https://music.apple.com/.../search` over TLS (`rustls`)
   - Localhost-only Chrome DevTools WebSocket (`127.0.0.1:<ephemeral_port>`)
 - **Hardened Input & Origin Guards:**
-  - Observer script execution is restricted to `*.spotify.com` origins in normal mode.
+  - Observer script reads standard playback state (`MediaSession`, `HTMLMediaElement`, `document.title`) and is restricted to `*.spotify.com` origins in normal mode.
   - Apple Music catalog URLs are strictly validated against `music://music.apple.com/` and `music://itunes.apple.com/` schemes before `open location`.
   - AppleScript strings strip control characters and escape quotes/backslashes; persistent IDs are strictly sanitized before interpolation.
 
@@ -77,7 +77,7 @@ If you want to add custom local ad-blocking or browser extensions to your own pr
 
 - **macOS 13.0+**
 - **Apple Music (`Music.app`)** signed in with an active subscription
-- **Google Chrome** installed (used for Spotify Web DRM + CDP control; falls back to Microsoft Edge if Chrome is absent)
+- **Google Chrome** installed (used for native Widevine Web playback + CDP state observation; falls back to Microsoft Edge if Chrome is absent)
 - **Building from source:** Xcode Command Line Tools (`xcode-select --install`) and Rust (`cargo`)
 
 ---
