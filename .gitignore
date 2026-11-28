@@ -14,3 +14,5 @@ releases/
 *Profile*/
 catalog_cache.json
 temp_playlist_pids.json
+benchmark_*.json
+scratch/

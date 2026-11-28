@@ -675,10 +675,12 @@ pub enum CatalogPlayTrigger {
     QueuedPlayNext,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AxPlayError {
     NotTrusted,
     Cancelled,
+    DeferredBusy,
+    FocusStolen,
     Other(String),
 }
 
@@ -687,6 +689,8 @@ impl std::fmt::Display for AxPlayError {
         match self {
             Self::NotTrusted => write!(f, "Accessibility permission not granted for SpotApple"),
             Self::Cancelled => write!(f, "Cancelled by newer track change"),
+            Self::DeferredBusy => write!(f, "Deferred because Music.app is currently active or hidden"),
+            Self::FocusStolen => write!(f, "Aborted because Music.app activated during background staging"),
             Self::Other(s) => write!(f, "{s}"),
         }
     }
@@ -766,6 +770,8 @@ pub fn trigger_catalog_play_blocking(
         expected_duration_ms,
         music_already_active,
         false,
+        true,
+        false,
         active_gen,
         my_gen,
     )
@@ -784,17 +790,42 @@ pub fn stage_catalog_track_blocking(
         expected_duration_ms,
         false,
         true,
+        true,
+        false,
         stage_gen,
         my_gen,
     )
 }
 
+pub fn stage_catalog_track_background_only(
+    expected_title: &str,
+    expected_artist: &str,
+    expected_duration_ms: u64,
+    stage_gen: &AtomicU64,
+    my_gen: u64,
+) -> Result<CatalogPlayTrigger, AxPlayError> {
+    run_catalog_row_action(
+        expected_title,
+        expected_artist,
+        expected_duration_ms,
+        false,
+        true,
+        false,
+        true,
+        stage_gen,
+        my_gen,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_catalog_row_action(
     expected_title: &str,
     expected_artist: &str,
     expected_duration_ms: u64,
     music_already_active: bool,
     stage_only: bool,
+    allow_unhide: bool,
+    enforce_focus_guard: bool,
     cancel_gen: &AtomicU64,
     my_gen: u64,
 ) -> Result<CatalogPlayTrigger, AxPlayError> {
@@ -802,8 +833,13 @@ fn run_catalog_row_action(
         return Err(AxPlayError::NotTrusted);
     }
 
-    let _focus_guard = applescript::FocusGuard::enter();
-    applescript::ensure_music_window_visible_background();
+    let _focus_guard = (!applescript::is_music_frontmost()).then(applescript::FocusGuard::enter);
+    if enforce_focus_guard && (applescript::is_music_frontmost() || applescript::is_music_hidden()) {
+        return Err(AxPlayError::DeferredBusy);
+    }
+    if allow_unhide {
+        applescript::ensure_music_window_visible_background();
+    }
 
     let pid = find_music_pid()
         .ok_or_else(|| AxPlayError::Other("Music.app process not found".to_string()))?;
@@ -819,6 +855,9 @@ fn run_catalog_row_action(
         if cancel_gen.load(Ordering::Acquire) != my_gen {
             return Err(AxPlayError::Cancelled);
         }
+        if enforce_focus_guard && applescript::is_music_frontmost() {
+            return Err(AxPlayError::FocusStolen);
+        }
 
         for win in collect_candidate_windows(app.as_ptr()) {
             if let Some(trigger) = try_trigger_in_window(
@@ -829,6 +868,7 @@ fn run_catalog_row_action(
                 expected_duration_ms,
                 music_already_active,
                 stage_only,
+                enforce_focus_guard,
                 cancel_gen,
                 my_gen,
             )? {
@@ -894,6 +934,69 @@ fn find_open_menus(
     menus
 }
 
+fn collect_sheet_text(el: AXUIElementRef, out: &mut Vec<String>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    for attr in ["AXValue", "AXTitle", "AXDescription"] {
+        if let Some(s) = ax_attr_string(el, attr) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    for child in ax_children(el) {
+        collect_sheet_text(child.as_ptr(), out, depth + 1);
+    }
+}
+
+fn is_duplicate_prompt_text(texts: &[String]) -> bool {
+    texts.iter().any(|t| {
+        t.contains("duplicate")
+            || t.contains("already in the playlist")
+            || t.contains("skip them")
+    })
+}
+
+/// Dismisses Music.app's "There are duplicates being added to the playlist" modal sheet via Skip/Cancel.
+fn dismiss_duplicate_playlist_sheet(win: AXUIElementRef) -> bool {
+    let mut candidates = ax_attr_array(win, "AXSheets");
+    for ch in ax_children(win) {
+        if matches!(ax_role(ch.as_ptr()).as_deref(), Some("AXSheet" | "AXDialog")) {
+            candidates.push(ch);
+        }
+    }
+    for sheet in candidates {
+        let mut texts = Vec::new();
+        collect_sheet_text(sheet.as_ptr(), &mut texts, 0);
+        if !is_duplicate_prompt_text(&texts) {
+            continue;
+        }
+        let mut buttons = Vec::new();
+        find_all_by_role_bounded(sheet.as_ptr(), "AXButton", &mut buttons, 0, 5);
+        let mut skip_btn: Option<CfRef> = None;
+        let mut cancel_btn: Option<CfRef> = None;
+        for btn in buttons {
+            let title = ax_title(btn.as_ptr()).unwrap_or_default().trim().to_ascii_lowercase();
+            let desc = ax_desc(btn.as_ptr()).unwrap_or_default().trim().to_ascii_lowercase();
+            if title == "skip" || desc == "skip" {
+                skip_btn = Some(btn);
+                break;
+            }
+            if (title == "cancel" || desc == "cancel") && cancel_btn.is_none() {
+                cancel_btn = Some(btn);
+            }
+        }
+        if let Some(btn) = skip_btn.or(cancel_btn) {
+            unsafe { AXUIElementSetMessagingTimeout(btn.as_ptr(), 0.2) };
+            let _ = ax_perform(btn.as_ptr(), "AXPress");
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_trigger_in_window(
     app: AXUIElementRef,
@@ -903,9 +1006,11 @@ fn try_trigger_in_window(
     expected_duration_ms: u64,
     music_already_active: bool,
     stage_only: bool,
+    enforce_focus_guard: bool,
     active_gen: &AtomicU64,
     my_gen: u64,
 ) -> Result<Option<CatalogPlayTrigger>, AxPlayError> {
+    let _ = dismiss_duplicate_playlist_sheet(win);
     let Some(table) = find_track_container_fast(win) else {
         return Ok(None);
     };
@@ -1036,6 +1141,13 @@ fn try_trigger_in_window(
             let _ = ax_perform(win, "AXCancel");
             return Err(AxPlayError::Cancelled);
         }
+        if enforce_focus_guard && applescript::is_music_frontmost() {
+            if let Some(ref btn) = more_btn {
+                let _ = ax_perform(btn.as_ptr(), "AXCancel");
+            }
+            let _ = ax_perform(win, "AXCancel");
+            return Err(AxPlayError::FocusStolen);
+        }
 
         let menus = find_open_menus(
             app,
@@ -1056,6 +1168,8 @@ fn try_trigger_in_window(
                     MenuItemKind::AddToTempPlaylist => {
                         unsafe { AXUIElementSetMessagingTimeout(item.as_ptr(), 0.25) };
                         if ax_perform(item.as_ptr(), "AXPress") == 0 {
+                            std::thread::sleep(Duration::from_millis(90));
+                            let _ = dismiss_duplicate_playlist_sheet(win);
                             return Ok(Some(CatalogPlayTrigger::AddedToTempPlaylist));
                         }
                     }
@@ -1489,5 +1603,13 @@ mod tests {
             classify_menu_item("Play Next", None, TEMP_PLAYLIST_NAME),
             MenuItemKind::PlayNext
         );
+    }
+
+    #[test]
+    fn detects_duplicate_playlist_prompt_text() {
+        assert!(is_duplicate_prompt_text(&[
+            "there are duplicates being added to the playlist. would you like to add the duplicates or skip them?".to_string()
+        ]));
+        assert!(!is_duplicate_prompt_text(&["normal album page".to_string()]));
     }
 }

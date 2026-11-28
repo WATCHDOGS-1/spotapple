@@ -2,8 +2,12 @@ use crate::catalog::{self, CatalogMatch, CatalogResolver};
 use crate::config::Config;
 use crate::library::LibraryIndex;
 use crate::log;
+use crate::macos::musickit::MusicKitCapabilities;
 use crate::macos::{applescript, ax, menubar};
 use crate::normalize::{normalize_title, split_artists};
+use crate::pipeline::{
+    make_canonical_key, PipelineDiagnosticsSnapshot, ReadySource, RollingPipeline,
+};
 use crate::protocol::{EventKind, PrefetchTrack, SpotifyEvent};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -77,6 +81,17 @@ impl SessionPlaylistCache {
         save_temp_pids(pids_path, &[]);
         pids
     }
+
+    pub fn invalidate_pid(&mut self, bad_pid: &str, pids_path: &Path) {
+        self.by_catalog_id.retain(|_, v| v != bad_pid);
+        self.by_sp_id.retain(|_, v| v != bad_pid);
+        self.by_norm_title.retain(|_, v| v != bad_pid);
+        let prev_len = self.added_pids.len();
+        self.added_pids.retain(|v| v != bad_pid);
+        if self.added_pids.len() != prev_len {
+            save_temp_pids(pids_path, &self.added_pids);
+        }
+    }
 }
 
 pub fn load_temp_pids(path: &Path) -> Vec<String> {
@@ -146,6 +161,7 @@ pub struct SyncEngine {
     live_resolving: Arc<AtomicBool>,
     prefetch_sem: Arc<Semaphore>,
     prefetched_keys: HashSet<String>,
+    pipeline: Option<Arc<RollingPipeline>>,
     enabled: bool,
     prompted_ax: bool,
     current_track: Option<TrackKey>,
@@ -159,21 +175,51 @@ pub struct SyncEngine {
 }
 
 impl SyncEngine {
-    pub fn new(config: Config, library: LibraryIndex, catalog: CatalogResolver) -> Self {
+    pub fn new(
+        config: Config,
+        library: LibraryIndex,
+        catalog: CatalogResolver,
+        caps: MusicKitCapabilities,
+    ) -> Self {
         catalog.spawn_warmup();
         let now = Instant::now();
+        let library_arc = Arc::new(RwLock::new(library));
+        let catalog_arc = Arc::new(Mutex::new(catalog));
+        let session_arc = Arc::new(Mutex::new(SessionPlaylistCache::default()));
+        let ui_lock = Arc::new(Mutex::new(()));
+        let stage_gen = Arc::new(AtomicU64::new(0));
+        let live_resolving = Arc::new(AtomicBool::new(false));
+
+        let pipeline = if config.experimental_prefetch {
+            let p = RollingPipeline::new(
+                config.clone(),
+                caps,
+                Arc::clone(&library_arc),
+                Arc::clone(&catalog_arc),
+                Arc::clone(&session_arc),
+                Arc::clone(&ui_lock),
+                Arc::clone(&stage_gen),
+                Arc::clone(&live_resolving),
+            );
+            p.spawn_workers();
+            Some(p)
+        } else {
+            None
+        };
+
         Self {
             config,
-            library: Arc::new(RwLock::new(library)),
-            catalog: Arc::new(Mutex::new(catalog)),
-            session_cache: Arc::new(Mutex::new(SessionPlaylistCache::default())),
-            music_ui_lock: Arc::new(Mutex::new(())),
+            library: library_arc,
+            catalog: catalog_arc,
+            session_cache: session_arc,
+            music_ui_lock: ui_lock,
             active_gen: Arc::new(AtomicU64::new(0)),
             prefetch_gen: Arc::new(AtomicU64::new(0)),
-            stage_gen: Arc::new(AtomicU64::new(0)),
-            live_resolving: Arc::new(AtomicBool::new(false)),
+            stage_gen,
+            live_resolving,
             prefetch_sem: Arc::new(Semaphore::new(4)),
             prefetched_keys: HashSet::new(),
+            pipeline,
             enabled: true,
             prompted_ax: false,
             current_track: None,
@@ -185,6 +231,12 @@ impl SyncEngine {
             music_active: Arc::new(AtomicBool::new(false)),
             inflight: None,
         }
+    }
+
+    pub fn diagnostics_snapshot(&self) -> Option<PipelineDiagnosticsSnapshot> {
+        self.pipeline
+            .as_ref()
+            .map(|p| p.state_machine.lock().unwrap().diagnostics_snapshot())
     }
 
     pub async fn refresh_library(&self) -> Result<usize, String> {
@@ -238,6 +290,21 @@ impl SyncEngine {
     pub async fn save_and_cleanup_on_exit(&self) {
         self.prefetch_gen.fetch_add(1, Ordering::AcqRel);
         self.stage_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(snap) = self.diagnostics_snapshot() {
+            pipeline_shutdown(&self.pipeline);
+            log::info(&format!(
+                "[EXP-METRICS] ready_hits={} lib_hits={} cold_misses={} dedups={} cancels={} stale_pid={} focus_aborts={} ax_transition={} ax_bg={}",
+                snap.ready_hits,
+                snap.library_hits,
+                snap.cold_misses,
+                snap.dedup_hits,
+                snap.cancellations,
+                snap.stale_pid_recoveries,
+                snap.focus_steal_aborts,
+                snap.ax_transition_invocations,
+                snap.ax_background_invocations
+            ));
+        }
         {
             let mut guard = self.catalog.lock().await;
             guard.save_cache_if_dirty();
@@ -269,12 +336,19 @@ impl SyncEngine {
 
         {
             let lib_guard = self.library.read().await;
+            let sc_guard = self.session_cache.lock().await;
             for t in tracks {
                 if t.title.trim().is_empty() {
                     continue;
                 }
                 if lib_guard
                     .find_best_match(&t.title, &t.artist, t.album.as_deref(), t.duration_ms)
+                    .is_some()
+                {
+                    continue;
+                }
+                if sc_guard
+                    .lookup(t.track_id.as_deref(), None, &t.title)
                     .is_some()
                 {
                     continue;
@@ -288,12 +362,12 @@ impl SyncEngine {
                     });
                 if self.prefetched_keys.insert(key) {
                     pending.push(t);
-                } else if cached_rechecks < 6 {
+                } else if cached_rechecks < 15 {
                     // Already cached URL from an earlier scroll/search — still eligible for zzz pre-staging
                     cached_rechecks += 1;
                     pending.push(t);
                 }
-                if pending.len() >= 16 {
+                if pending.len() >= 15 {
                     break;
                 }
             }
@@ -318,9 +392,9 @@ impl SyncEngine {
         let temp_pids_path = self.config.temp_pids_path.clone();
 
         tokio::spawn(async move {
-            let (client, amp_token, country) = {
+            let (client, country) = {
                 let guard = catalog.lock().await;
-                (guard.client(), guard.amp_token(), guard.country().to_string())
+                (guard.client(), guard.country().to_string())
             };
 
             let mut handles = Vec::with_capacity(pending.len());
@@ -330,7 +404,6 @@ impl SyncEngine {
                 }
                 let catalog_item = Arc::clone(&catalog);
                 let client_item = client.clone();
-                let amp_item = amp_token.clone();
                 let country_item = country.clone();
                 let sem_item = Arc::clone(&sem);
                 let pgen_item = Arc::clone(&pgen_ref);
@@ -358,7 +431,6 @@ impl SyncEngine {
                     }
                     if let Ok(Some(found)) = catalog::resolve_remote(
                         &client_item,
-                        &amp_item,
                         &country_item,
                         &item.title,
                         &item.artist,
@@ -453,7 +525,13 @@ impl SyncEngine {
         }
 
         if ev.kind == EventKind::Prefetch {
-            self.start_prefetch(ev.prefetch).await;
+            if let Some(ref pipeline) = self.pipeline {
+                pipeline
+                    .submit_prefetch_batch(ev.queue_epoch, ev.prefetch)
+                    .await;
+            } else {
+                self.start_prefetch(ev.prefetch).await;
+            }
             return;
         }
 
@@ -497,6 +575,7 @@ impl SyncEngine {
             *self.last_playback_started_at.lock().await = None;
 
             let need_ax_prompt = if !self.config.headless_probe
+                && !self.config.experimental_prefetch
                 && !self.prompted_ax
                 && !ax::is_process_trusted()
             {
@@ -522,6 +601,7 @@ impl SyncEngine {
             let last_playback_started_at = Arc::clone(&self.last_playback_started_at);
             let music_active = Arc::clone(&self.music_active);
             let temp_pids_path = self.config.temp_pids_path.clone();
+            let pipeline_opt = self.pipeline.clone();
 
             let label = if ev.artist.is_empty() {
                 format!("Syncing: {}", ev.title)
@@ -537,23 +617,40 @@ impl SyncEngine {
                 if active_gen.load(Ordering::Acquire) != my_gen {
                     return;
                 }
-                sync_new_track(
-                    ev,
-                    now,
-                    is_initial_sync,
-                    library,
-                    catalog,
-                    session_cache,
-                    music_ui_lock,
-                    temp_pids_path,
-                    active_gen,
-                    stage_gen,
-                    live_resolving,
-                    last_playback_started_at,
-                    music_active,
-                    my_gen,
-                )
-                .await;
+                if let Some(pipeline) = pipeline_opt {
+                    sync_new_track_experimental(
+                        ev,
+                        now,
+                        is_initial_sync,
+                        library,
+                        session_cache,
+                        pipeline,
+                        temp_pids_path,
+                        active_gen,
+                        last_playback_started_at,
+                        music_active,
+                        my_gen,
+                    )
+                    .await;
+                } else {
+                    sync_new_track(
+                        ev,
+                        now,
+                        is_initial_sync,
+                        library,
+                        catalog,
+                        session_cache,
+                        music_ui_lock,
+                        temp_pids_path,
+                        active_gen,
+                        stage_gen,
+                        live_resolving,
+                        last_playback_started_at,
+                        music_active,
+                        my_gen,
+                    )
+                    .await;
+                }
             }));
             return;
         }
@@ -635,6 +732,24 @@ async fn stage_one_track(
         return false;
     }
 
+    if let Ok(Some((pid, _))) = applescript::find_temp_playlist_match(
+        &cat_match.track_name,
+        &cat_match.artist_name,
+        cat_match.duration_ms,
+    )
+    .await
+    {
+        let mut sc = session_cache.lock().await;
+        sc.insert(
+            sp_track_id,
+            cat_match.track_id,
+            &cat_match.track_name,
+            pid,
+            temp_pids_path,
+        );
+        return true;
+    }
+
     if applescript::open_catalog_url(&cat_match.music_url).await.is_err() {
         return false;
     }
@@ -662,8 +777,12 @@ async fn stage_one_track(
         if stage_gen.load(Ordering::Acquire) != my_sgen {
             return false;
         }
-        if let Ok(Some((pid, _name))) =
-            applescript::find_temp_playlist_recent(&cat_match.track_name).await
+        if let Ok(Some((pid, _name))) = applescript::find_temp_playlist_match(
+            &cat_match.track_name,
+            &cat_match.artist_name,
+            cat_match.duration_ms,
+        )
+        .await
         {
             let mut sc = session_cache.lock().await;
             sc.insert(
@@ -817,13 +936,12 @@ async fn sync_new_track(
         let lookup_start = Instant::now();
         stage_gen.fetch_add(1, Ordering::AcqRel);
         live_resolving.store(true, Ordering::Release);
-        let (client, amp_token, country) = {
+        let (client, country) = {
             let guard = catalog.lock().await;
-            (guard.client(), guard.amp_token(), guard.country().to_string())
+            (guard.client(), guard.country().to_string())
         };
         let resolved = catalog::resolve_remote(
             &client,
-            &amp_token,
             &country,
             &ev.title,
             &ev.artist,
@@ -1014,7 +1132,9 @@ async fn sync_new_track(
                 return;
             }
         }
-        Ok(Err(ax::AxPlayError::Cancelled)) => return,
+        Ok(Err(ax::AxPlayError::Cancelled))
+        | Ok(Err(ax::AxPlayError::DeferredBusy))
+        | Ok(Err(ax::AxPlayError::FocusStolen)) => return,
         Ok(Err(ax::AxPlayError::NotTrusted)) => {
             menubar::set_status(menubar::accessibility_needed_status(), true);
             log::error("[ERR] Accessibility permission not granted for SpotApple");
@@ -1122,8 +1242,329 @@ async fn try_in_app_background_search(
     false
 }
 
+fn pipeline_shutdown(pipeline: &Option<Arc<RollingPipeline>>) {
+    if let Some(ref p) = pipeline {
+        p.shutdown();
+    }
+}
+
 fn titles_loosely_match(a: &str, b: &str) -> bool {
     let na = normalize_title(a);
     let nb = normalize_title(b);
     !na.is_empty() && !nb.is_empty() && (na == nb || na.contains(&nb) || nb.contains(&na))
+}
+
+/// Experimental zero-AX, zero-discovery playback transition controller.
+/// Playback transitions only dispatch against LocalLibrary or pre-staged READY persistent IDs.
+#[allow(clippy::too_many_arguments)]
+async fn sync_new_track_experimental(
+    ev: SpotifyEvent,
+    event_received_at: Instant,
+    is_initial_sync: bool,
+    library: Arc<RwLock<LibraryIndex>>,
+    session_cache: Arc<Mutex<SessionPlaylistCache>>,
+    pipeline: Arc<RollingPipeline>,
+    temp_pids_path: PathBuf,
+    active_gen: Arc<AtomicU64>,
+    last_playback_started_at: Arc<Mutex<Option<Instant>>>,
+    music_active: Arc<AtomicBool>,
+    my_gen: u64,
+) {
+    if is_initial_sync {
+        if let Ok(status) = applescript::get_status().await {
+            music_active.store(
+                status.state != applescript::PlayerState::Stopped,
+                Ordering::Release,
+            );
+            if status.state == applescript::PlayerState::Playing
+                && titles_loosely_match(&status.track_name, &ev.title)
+            {
+                *last_playback_started_at.lock().await = Some(Instant::now());
+                menubar::set_status(&format!("Playing: {} — {}", ev.title, ev.artist), true);
+                return;
+            }
+        }
+    }
+
+    if active_gen.load(Ordering::Acquire) != my_gen {
+        return;
+    }
+
+    let (canon_key, _) = make_canonical_key(ev.track_id.as_deref(), &ev.title, &ev.artist);
+
+    // 1. Local Apple Music library match (zero UI, zero discovery)
+    let lib_hit = {
+        let lib_guard = library.read().await;
+        lib_guard
+            .find_best_match(&ev.title, &ev.artist, ev.album.as_deref(), ev.duration_ms)
+            .map(|(t, score)| (t.clone(), score))
+    };
+    if let Some((lib_track, score)) = lib_hit {
+        match applescript::play_library_track(&lib_track.persistent_id).await {
+            Ok(()) => {
+                finish_playback_state(
+                    &ev,
+                    &lib_track.name,
+                    &lib_track.artist,
+                    &last_playback_started_at,
+                    &music_active,
+                )
+                .await;
+                let total_ms = event_received_at.elapsed().as_millis() as f64;
+                {
+                    let mut sm = pipeline.state_machine.lock().unwrap();
+                    let active_key = sm.set_active_track(
+                        ev.track_id.as_deref(),
+                        &ev.title,
+                        &ev.artist,
+                        ev.album.as_deref(),
+                        ev.duration_ms,
+                    );
+                    sm.metrics.library_hits += 1;
+                    sm.metrics.record_transition_ms(total_ms);
+                    sm.mark_ready(
+                        &active_key,
+                        ReadySource::LocalLibrary {
+                            persistent_id: lib_track.persistent_id,
+                        },
+                        Some(0),
+                    );
+                    sm.mark_playing(&active_key);
+                }
+                log::info(&format!(
+                    "[EXP-SYNC] {} — {} (library {:.0}%, {:.0}ms)",
+                    lib_track.name,
+                    lib_track.artist,
+                    score * 100.0,
+                    total_ms
+                ));
+                pipeline.on_playback_started();
+                return;
+            }
+            Err(e) => {
+                log::error(&format!(
+                    "[WARN] Library playback failed, invalidating stale PID: {e}"
+                ));
+                let mut sm = pipeline.state_machine.lock().unwrap();
+                sm.invalidate_stale_pid(&canon_key);
+            }
+        }
+    }
+
+    if active_gen.load(Ordering::Acquire) != my_gen {
+        return;
+    }
+
+    // 2. READY queue / SessionPlaylistCache lookup (zero AX, zero catalog search)
+    let ready_lookup = pipeline.lookup_ready_by_metadata(
+        ev.track_id.as_deref(),
+        &ev.title,
+        &ev.artist,
+    );
+    let session_pid = if let Some((_, ref src)) = ready_lookup {
+        Some(src.persistent_id().to_string())
+    } else {
+        let sc = session_cache.lock().await;
+        sc.lookup(ev.track_id.as_deref(), None, &ev.title)
+    };
+
+    if let Some(pid) = session_pid {
+        match applescript::play_temp_playlist_track(&pid).await {
+            Ok(()) => {
+                finish_playback_state(
+                    &ev,
+                    &ev.title,
+                    &ev.artist,
+                    &last_playback_started_at,
+                    &music_active,
+                )
+                .await;
+                let total_ms = event_received_at.elapsed().as_millis() as f64;
+                {
+                    let mut sm = pipeline.state_machine.lock().unwrap();
+                    let active_key = sm.set_active_track(
+                        ev.track_id.as_deref(),
+                        &ev.title,
+                        &ev.artist,
+                        ev.album.as_deref(),
+                        ev.duration_ms,
+                    );
+                    sm.metrics.ready_hits += 1;
+                    sm.metrics.record_transition_ms(total_ms);
+                    sm.mark_ready(
+                        &active_key,
+                        ReadySource::StagedPlaylist {
+                            persistent_id: pid,
+                            catalog_id: None,
+                            via_api: false,
+                        },
+                        Some(0),
+                    );
+                    sm.mark_playing(&active_key);
+                }
+                log::info(&format!(
+                    "[EXP-SYNC] {} — {} (READY hit, {:.0}ms)",
+                    ev.title, ev.artist, total_ms
+                ));
+                pipeline.on_playback_started();
+                return;
+            }
+            Err(e) => {
+                log::error(&format!(
+                    "[WARN] Staged PID stale/unplayable, recovering in background: {e}"
+                ));
+                {
+                    let mut sc = session_cache.lock().await;
+                    sc.invalidate_pid(&pid, &temp_pids_path);
+                }
+                let mut sm = pipeline.state_machine.lock().unwrap();
+                sm.invalidate_stale_pid(&canon_key);
+            }
+        }
+    }
+
+    // 3. Cold miss: NEVER invoke AX or open_catalog_url during playback transition.
+    // Pause previous Music.app playback cleanly, promote track to priority 0 in background pipeline,
+    // and dispatch playback once background staging reaches READY.
+    let _ = applescript::pause().await;
+    {
+        let mut sm = pipeline.state_machine.lock().unwrap();
+        sm.metrics.cold_misses += 1;
+    }
+    menubar::set_status(&format!("Preparing: {} — {}", ev.title, ev.artist), true);
+
+    let key = pipeline.promote_active_track(
+        ev.track_id.as_deref(),
+        &ev.title,
+        &ev.artist,
+        ev.album.as_deref(),
+        ev.duration_ms,
+    );
+
+    if let Some(src) = pipeline
+        .wait_until_ready_or_terminal(&key, &active_gen, my_gen, Duration::from_secs(12))
+        .await
+    {
+        if active_gen.load(Ordering::Acquire) != my_gen {
+            return;
+        }
+        let play_res = match src {
+            ReadySource::LocalLibrary { ref persistent_id } => {
+                applescript::play_library_track(persistent_id).await
+            }
+            ReadySource::StagedPlaylist {
+                ref persistent_id, ..
+            } => applescript::play_temp_playlist_track(persistent_id).await,
+        };
+        if play_res.is_ok() {
+            // Start cleanly at 0s without rubberbanding to match small Spotify lead offsets.
+            finish_playback_state(
+                &ev,
+                &ev.title,
+                &ev.artist,
+                &last_playback_started_at,
+                &music_active,
+            )
+            .await;
+            let total_ms = event_received_at.elapsed().as_millis() as f64;
+            {
+                let mut sm = pipeline.state_machine.lock().unwrap();
+                sm.metrics.record_transition_ms(total_ms);
+                sm.mark_playing(&key);
+            }
+            log::info(&format!(
+                "[EXP-SYNC] {} — {} (deferred background READY, {:.0}ms)",
+                ev.title, ev.artist, total_ms
+            ));
+            pipeline.on_playback_started();
+            return;
+        }
+    }
+
+    if active_gen.load(Ordering::Acquire) == my_gen {
+        if ax::is_process_trusted()
+            && !applescript::is_music_frontmost()
+            && try_in_app_background_search(
+                &ev,
+                &ev.title,
+                &ev.artist,
+                None,
+                &active_gen,
+                &last_playback_started_at,
+                &music_active,
+                my_gen,
+                event_received_at,
+            )
+            .await
+        {
+            pipeline.on_playback_started();
+            return;
+        }
+        menubar::set_status(&format!("Waiting for prep: {}", ev.title), true);
+        log::info(&format!(
+            "[EXP-MISS] Track not READY before transition: '{}'",
+            ev.title
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::musickit::MusicKitCapabilities;
+
+    fn dummy_caps() -> MusicKitCapabilities {
+        MusicKitCapabilities {
+            status: "ok".to_string(),
+            has_musickit_entitlement: false,
+            music_authorization_status: "authorized".to_string(),
+            music_library_read_available: true,
+            music_library_write_available: false,
+            system_music_player_available: false,
+            has_developer_token: false,
+            has_user_token: false,
+        }
+    }
+
+    #[test]
+    fn invalidates_stale_pid_from_session_cache() {
+        let tmp = std::env::temp_dir().join("spotapple_test_invalidate_pids.json");
+        let _ = fs::remove_file(&tmp);
+        let mut sc = SessionPlaylistCache::default();
+        sc.insert(
+            Some("sp_test_1"),
+            1001,
+            "Synthetic Song",
+            "BADPID001".to_string(),
+            &tmp,
+        );
+        assert_eq!(
+            sc.lookup(Some("sp_test_1"), Some(1001), "Synthetic Song").as_deref(),
+            Some("BADPID001")
+        );
+        sc.invalidate_pid("BADPID001", &tmp);
+        assert_eq!(sc.lookup(Some("sp_test_1"), Some(1001), "Synthetic Song"), None);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn feature_gate_preserves_legacy_when_disabled_and_enables_pipeline_when_on() {
+        let legacy_cfg = Config::for_test("US", false);
+        let legacy = SyncEngine::new(
+            legacy_cfg,
+            LibraryIndex::default(),
+            CatalogResolver::new("US".into(), PathBuf::from("/tmp/spotapple_nonexistent_cache.json")),
+            dummy_caps(),
+        );
+        assert!(legacy.diagnostics_snapshot().is_none());
+
+        let exp_cfg = Config::for_test("US", true);
+        let exp = SyncEngine::new(
+            exp_cfg,
+            LibraryIndex::default(),
+            CatalogResolver::new("US".into(), PathBuf::from("/tmp/spotapple_nonexistent_cache.json")),
+            dummy_caps(),
+        );
+        assert!(exp.diagnostics_snapshot().is_some());
+    }
 }

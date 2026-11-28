@@ -91,6 +91,20 @@ JSON.stringify({
         self.tracks.len()
     }
 
+    pub fn from_tracks(tracks: Vec<LibraryTrack>) -> Self {
+        let mut by_norm_title: HashMap<String, Vec<usize>> = HashMap::with_capacity(tracks.len());
+        for (idx, t) in tracks.iter().enumerate() {
+            by_norm_title
+                .entry(t.norm_title.clone())
+                .or_default()
+                .push(idx);
+        }
+        Self {
+            tracks,
+            by_norm_title,
+        }
+    }
+
     pub fn find_best_match(
         &self,
         sp_title: &str,

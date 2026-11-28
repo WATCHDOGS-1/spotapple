@@ -90,7 +90,7 @@ static volatile bool g_app_ready = false;
         } else {
             btn.title = @"♫ SpotApple";
         }
-        btn.toolTip = @"SpotApple v0.5.1: Spotify Frontend + Apple Music Player";
+        btn.toolTip = @"SpotApple v1.0.0: Spotify Frontend + Apple Music Lossless Player";
     }
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"SpotApple"];
@@ -127,7 +127,7 @@ static volatile bool g_app_ready = false;
     [openAm setTarget:self];
     [menu addItem:openAm];
 
-    NSMenuItem *arrangeItem = [[NSMenuItem alloc] initWithTitle:@"Arrange Spotify + Mini Player"
+    NSMenuItem *arrangeItem = [[NSMenuItem alloc] initWithTitle:@"Arrange Spotify + Apple Music"
                                                          action:@selector(onArrangeWindows:)
                                                   keyEquivalent:@""];
     [arrangeItem setTarget:self];

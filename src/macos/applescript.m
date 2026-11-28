@@ -74,36 +74,44 @@ char *spotapple_osa_cached(int32_t kind, char **err_out) {
             switch (kind) {
                 case 1:
                     script = compile_cached(&g_script_pause,
-                        @"tell application \"Music\" to if player state is playing then pause");
+                        @"with timeout of 2 seconds\n"
+                        @"    tell application \"Music\" to if player state is playing then pause\n"
+                        @"end timeout");
                     break;
                 case 2:
                     script = compile_cached(&g_script_resume,
-                        @"tell application \"Music\" to if player state is not playing then play");
+                        @"with timeout of 2 seconds\n"
+                        @"    tell application \"Music\" to if player state is not playing then play\n"
+                        @"end timeout");
                     break;
                 case 3:
                     script = compile_cached(&g_script_next_play,
-                        @"tell application \"Music\"\n"
-                        @"    next track\n"
-                        @"    if player state is not playing then play\n"
-                        @"end tell");
+                        @"with timeout of 2 seconds\n"
+                        @"    tell application \"Music\"\n"
+                        @"        next track\n"
+                        @"        if player state is not playing then play\n"
+                        @"    end tell\n"
+                        @"end timeout");
                     break;
                 case 4:
                     script = compile_cached(&g_script_status,
-                        @"tell application \"Music\"\n"
-                        @"    set playerState to (player state as text)\n"
-                        @"    if playerState is \"stopped\" then\n"
-                        @"        return \"stopped\" & tab & \"\" & tab & \"0\"\n"
-                        @"    end if\n"
-                        @"    set trackName to \"\"\n"
-                        @"    try\n"
-                        @"        set trackName to (name of current track as text)\n"
-                        @"    end try\n"
-                        @"    set playerPos to 0\n"
-                        @"    try\n"
-                        @"        set playerPos to player position\n"
-                        @"    end try\n"
-                        @"    return playerState & tab & trackName & tab & (playerPos as text)\n"
-                        @"end tell");
+                        @"with timeout of 2 seconds\n"
+                        @"    tell application \"Music\"\n"
+                        @"        set playerState to (player state as text)\n"
+                        @"        if playerState is \"stopped\" then\n"
+                        @"            return \"stopped\" & tab & \"\" & tab & \"0\"\n"
+                        @"        end if\n"
+                        @"        set trackName to \"\"\n"
+                        @"        try\n"
+                        @"            set trackName to (name of current track as text)\n"
+                        @"        end try\n"
+                        @"        set playerPos to 0\n"
+                        @"        try\n"
+                        @"            set playerPos to player position\n"
+                        @"        end try\n"
+                        @"        return playerState & tab & trackName & tab & (playerPos as text)\n"
+                        @"    end tell\n"
+                        @"end timeout");
                     break;
                 default:
                     break;
@@ -133,6 +141,30 @@ bool spotapple_is_music_frontmost(void) {
             [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.Music"];
         NSRunningApplication *first = [apps firstObject];
         return first ? (bool)first.isActive : false;
+    }
+}
+
+bool spotapple_is_music_hidden(void) {
+    @autoreleasepool {
+        NSArray<NSRunningApplication *> *apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.Music"];
+        NSRunningApplication *first = [apps firstObject];
+        return first ? (bool)first.isHidden : false;
+    }
+}
+
+int32_t spotapple_frontmost_pid(void) {
+    @autoreleasepool {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        return front ? (int32_t)front.processIdentifier : -1;
+    }
+}
+
+char *spotapple_frontmost_bundle_id(void) {
+    @autoreleasepool {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        NSString *bid = front.bundleIdentifier ?: @"";
+        return strdup([bid UTF8String]);
     }
 }
 
@@ -211,7 +243,7 @@ void spotapple_focus_guard_end(void *raw_token) {
     }
 }
 
-static void spotapple_tuck_main_music_window_if_misplaced(void);
+static void spotapple_ensure_main_music_window_onscreen(void);
 
 bool spotapple_open_url_background(const char *url_utf8, bool restore_focus, char **err_out) {
     if (!url_utf8) return false;
@@ -252,7 +284,7 @@ bool spotapple_open_url_background(const char *url_utf8, bool restore_focus, cha
                }];
 
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)));
-        spotapple_tuck_main_music_window_if_misplaced();
+        spotapple_ensure_main_music_window_onscreen();
         if (guard) {
             spotapple_focus_guard_end(guard);
         }
@@ -291,10 +323,10 @@ typedef struct {
     int32_t spotify_y;
     int32_t spotify_w;
     int32_t spotify_h;
-    int32_t mini_x;
-    int32_t mini_y;
-    int32_t mini_w;
-    int32_t mini_h;
+    int32_t music_x;
+    int32_t music_y;
+    int32_t music_w;
+    int32_t music_h;
 } SpotAppleLayout;
 
 static SpotAppleLayout g_last_layout = {0};
@@ -324,8 +356,8 @@ void spotapple_compute_side_by_side_layout(SpotAppleLayout *out) {
 
         double vx = 0.0;
         double vy = 32.0;
-        double vw = 1440.0;
-        double vh = 860.0;
+        double vw = 1920.0;
+        double vh = 960.0;
 
         if (visible.size.width > 400.0 && visible.size.height > 300.0 && primaryHeight > 0.0) {
             vx = visible.origin.x;
@@ -343,14 +375,12 @@ void spotapple_compute_side_by_side_layout(SpotAppleLayout *out) {
         }
 
         const int32_t gap = 10;
-        int32_t miniW = (int32_t)llround(fmax(340.0, fmin(440.0, vw * 0.28)));
-        if (miniW > (int32_t)(vw * 0.42)) {
-            miniW = (int32_t)llround(fmax(280.0, vw * 0.34));
-        }
-        int32_t spotifyW = (int32_t)llround(vw) - miniW - gap;
-        if (spotifyW < 540 && (int32_t)llround(vw) > 900) {
-            spotifyW = 540;
-            miniW = (int32_t)llround(vw) - spotifyW - gap;
+        // Music.app browser window enforces a 980px minimum width on macOS; tile Spotify left and Music right.
+        int32_t musicW = (int32_t)llround(fmax(980.0, fmin(1080.0, vw * 0.48)));
+        int32_t spotifyW = (int32_t)llround(vw) - musicW - gap;
+        if (spotifyW < 560) {
+            spotifyW = (int32_t)llround(fmax(560.0, vw * 0.52));
+            musicW = (int32_t)fmax(980.0, vw * 0.50);
         }
 
         out->spotify_x = (int32_t)llround(vx);
@@ -358,10 +388,12 @@ void spotapple_compute_side_by_side_layout(SpotAppleLayout *out) {
         out->spotify_w = spotifyW;
         out->spotify_h = (int32_t)llround(vh);
 
-        out->mini_x = out->spotify_x + out->spotify_w + gap;
-        out->mini_y = out->spotify_y;
-        out->mini_w = miniW;
-        out->mini_h = (int32_t)llround(fmax(320.0, fmin(480.0, vh * 0.46)));
+        int32_t idealMusicX = out->spotify_x + out->spotify_w + gap;
+        int32_t rightAlignedX = out->spotify_x + (int32_t)llround(vw) - musicW;
+        out->music_x = (idealMusicX + musicW <= out->spotify_x + (int32_t)llround(vw)) ? idealMusicX : rightAlignedX;
+        out->music_y = out->spotify_y;
+        out->music_w = musicW;
+        out->music_h = (int32_t)llround(vh);
     }
 }
 
@@ -486,7 +518,16 @@ static bool read_ax_window_bounds(AXUIElementRef win, CGRect *outRect) {
     return ok;
 }
 
-static void spotapple_tuck_main_music_window_if_misplaced(void) {
+static void close_mini_player_window(AXUIElementRef miniWin) {
+    if (!miniWin) return;
+    CFTypeRef closeBtn = NULL;
+    if (AXUIElementCopyAttributeValue(miniWin, kAXCloseButtonAttribute, &closeBtn) == kAXErrorSuccess && closeBtn) {
+        AXUIElementPerformAction((AXUIElementRef)closeBtn, kAXPressAction);
+        CFRelease(closeBtn);
+    }
+}
+
+static void spotapple_ensure_main_music_window_onscreen(void) {
     if (!g_has_last_layout || !AXIsProcessTrusted() || spotapple_is_music_frontmost()) {
         return;
     }
@@ -502,21 +543,18 @@ static void spotapple_tuck_main_music_window_if_misplaced(void) {
     if (mainWin) {
         CGRect cur = CGRectZero;
         if (read_ax_window_bounds(mainWin, &cur)) {
-            bool offscreenOrOverlapping =
-                cur.origin.x < (double)g_last_layout.spotify_x ||
-                cur.origin.y > (double)g_last_layout.spotify_y + 120.0 ||
-                (cur.origin.x + cur.size.width) > (double)g_last_layout.mini_x - 2.0 ||
+            bool pushedOffscreen =
+                cur.origin.y > (double)g_last_layout.music_y + 240.0 ||
+                cur.origin.x < (double)g_last_layout.spotify_x - 80.0 ||
                 cur.size.width < 600.0 ||
                 cur.size.height < 400.0;
-            if (offscreenOrOverlapping) {
-                double insetW = fmax(760.0, (double)g_last_layout.spotify_w - 40.0);
-                double insetH = fmax(560.0, (double)g_last_layout.spotify_h - 40.0);
+            if (pushedOffscreen) {
                 set_ax_window_bounds(
                     mainWin,
-                    (double)g_last_layout.spotify_x + 20.0,
-                    (double)g_last_layout.spotify_y + 20.0,
-                    insetW,
-                    insetH
+                    (double)g_last_layout.music_x,
+                    (double)g_last_layout.music_y,
+                    (double)g_last_layout.music_w,
+                    (double)g_last_layout.music_h
                 );
             }
         }
@@ -526,7 +564,7 @@ static void spotapple_tuck_main_music_window_if_misplaced(void) {
     CFRelease(app);
 }
 
-bool spotapple_arrange_music_windows(const SpotAppleLayout *layout, bool open_mini_player, bool bring_to_front) {
+bool spotapple_arrange_music_windows(const SpotAppleLayout *layout, bool bring_to_front) {
     if (!layout || !AXIsProcessTrusted()) return false;
     g_last_layout = *layout;
     g_has_last_layout = true;
@@ -548,22 +586,9 @@ bool spotapple_arrange_music_windows(const SpotAppleLayout *layout, bool open_mi
         AXUIElementRef mainWin = NULL;
         find_music_ax_windows(app, &miniWin, &mainWin);
 
-        if (!miniWin && open_mini_player) {
-            if (press_music_window_menu_item(app, @"Mini Player")) {
-                for (int i = 0; i < 25 && !miniWin; i++) {
-                    usleep(20000);
-                    if (mainWin) {
-                        CFRelease(mainWin);
-                        mainWin = NULL;
-                    }
-                    find_music_ax_windows(app, &miniWin, &mainWin);
-                }
-            }
-        }
-
-        if (miniWin && !mainWin) {
+        if (!mainWin) {
             if (press_music_window_menu_item(app, @"Music")) {
-                for (int i = 0; i < 20 && !mainWin; i++) {
+                for (int i = 0; i < 25 && !mainWin; i++) {
                     usleep(20000);
                     if (miniWin) {
                         CFRelease(miniWin);
@@ -574,33 +599,24 @@ bool spotapple_arrange_music_windows(const SpotAppleLayout *layout, bool open_mi
             }
         }
 
-        if (mainWin) {
-            // Keep main Music window tucked cleanly inside the left pane behind Spotify.
-            double insetW = fmax(760.0, (double)layout->spotify_w - 40.0);
-            double insetH = fmax(560.0, (double)layout->spotify_h - 40.0);
-            set_ax_window_bounds(
-                mainWin,
-                (double)layout->spotify_x + 20.0,
-                (double)layout->spotify_y + 20.0,
-                insetW,
-                insetH
-            );
+        if (mainWin && miniWin) {
+            close_mini_player_window(miniWin);
         }
 
         bool ok = false;
-        if (miniWin) {
+        if (mainWin) {
             set_ax_window_bounds(
-                miniWin,
-                (double)layout->mini_x,
-                (double)layout->mini_y,
-                (double)layout->mini_w,
-                (double)layout->mini_h
+                mainWin,
+                (double)layout->music_x,
+                (double)layout->music_y,
+                (double)layout->music_w,
+                (double)layout->music_h
             );
             if (bring_to_front) {
                 NSRunningApplication *musicApp =
                     [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
                 reactivate_app(musicApp);
-                AXUIElementPerformAction(miniWin, kAXRaiseAction);
+                AXUIElementPerformAction(mainWin, kAXRaiseAction);
                 usleep(40000);
             }
             ok = true;

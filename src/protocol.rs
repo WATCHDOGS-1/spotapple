@@ -13,6 +13,10 @@ pub struct PrefetchTrack {
     pub album: Option<String>,
     #[serde(default)]
     pub duration_ms: u64,
+    #[serde(default)]
+    pub queue_position: Option<usize>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,6 +40,8 @@ pub struct SpotifyEvent {
     pub is_playing: bool,
     #[serde(default)]
     pub is_ad: bool,
+    #[serde(default)]
+    pub queue_epoch: u64,
     #[serde(default)]
     pub prefetch: Vec<PrefetchTrack>,
 }

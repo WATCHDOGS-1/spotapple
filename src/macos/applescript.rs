@@ -1,4 +1,4 @@
-use crate::normalize::normalize_title;
+use crate::normalize::{normalize_title, score_candidate};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use tokio::process::Command;
@@ -27,16 +27,19 @@ pub struct SideBySideLayout {
     pub spotify_y: i32,
     pub spotify_w: i32,
     pub spotify_h: i32,
-    pub mini_x: i32,
-    pub mini_y: i32,
-    pub mini_w: i32,
-    pub mini_h: i32,
+    pub music_x: i32,
+    pub music_y: i32,
+    pub music_w: i32,
+    pub music_h: i32,
 }
 
 extern "C" {
     fn spotapple_osa_run_source(source_utf8: *const c_char, err_out: *mut *mut c_char) -> *mut c_char;
     fn spotapple_osa_cached(kind: i32, err_out: *mut *mut c_char) -> *mut c_char;
     fn spotapple_is_music_frontmost() -> bool;
+    fn spotapple_is_music_hidden() -> bool;
+    fn spotapple_frontmost_pid() -> i32;
+    fn spotapple_frontmost_bundle_id() -> *mut c_char;
     fn spotapple_ensure_music_unhidden();
     fn spotapple_focus_guard_begin() -> *mut std::ffi::c_void;
     fn spotapple_focus_guard_end(raw_token: *mut std::ffi::c_void);
@@ -49,7 +52,6 @@ extern "C" {
     fn spotapple_compute_side_by_side_layout(out: *mut SideBySideLayout);
     fn spotapple_arrange_music_windows(
         layout: *const SideBySideLayout,
-        open_mini_player: bool,
         bring_to_front: bool,
     ) -> bool;
     fn spotapple_free_cstr(p: *mut c_char);
@@ -81,6 +83,18 @@ pub fn post_return_to_pid(pid: i32) -> bool {
 
 pub fn is_music_frontmost() -> bool {
     unsafe { spotapple_is_music_frontmost() }
+}
+
+pub fn is_music_hidden() -> bool {
+    unsafe { spotapple_is_music_hidden() }
+}
+
+pub fn frontmost_pid() -> i32 {
+    unsafe { spotapple_frontmost_pid() }
+}
+
+pub fn frontmost_bundle_id() -> String {
+    take_cstr(unsafe { spotapple_frontmost_bundle_id() }).unwrap_or_default()
 }
 
 fn take_cstr(ptr: *mut c_char) -> Option<String> {
@@ -177,24 +191,20 @@ pub fn compute_side_by_side_layout() -> SideBySideLayout {
     let mut layout = SideBySideLayout {
         spotify_x: 0,
         spotify_y: 32,
-        spotify_w: 1020,
-        spotify_h: 840,
-        mini_x: 1030,
-        mini_y: 32,
-        mini_w: 400,
-        mini_h: 400,
+        spotify_w: 930,
+        spotify_h: 960,
+        music_x: 940,
+        music_y: 32,
+        music_w: 980,
+        music_h: 960,
     };
     unsafe { spotapple_compute_side_by_side_layout(&mut layout) };
     layout
 }
 
-pub async fn arrange_music_windows(
-    layout: SideBySideLayout,
-    open_mini_player: bool,
-    bring_to_front: bool,
-) -> bool {
+pub async fn arrange_music_windows(layout: SideBySideLayout, bring_to_front: bool) -> bool {
     tokio::task::spawn_blocking(move || unsafe {
-        spotapple_arrange_music_windows(&layout, open_mini_player, bring_to_front)
+        spotapple_arrange_music_windows(&layout, bring_to_front)
     })
     .await
     .unwrap_or(false)
@@ -274,10 +284,12 @@ pub async fn play_library_track(persistent_id: &str) -> Result<(), String> {
     }
     let id_esc = escape_applescript_str(persistent_id);
     let script = format!(
-        r#"tell application "Music"
-    set t to first track of library playlist 1 whose persistent ID is "{id_esc}"
-    play t
-end tell"#
+        r#"with timeout of 3 seconds
+    tell application "Music"
+        set t to first track of library playlist 1 whose persistent ID is "{id_esc}"
+        play t
+    end tell
+end timeout"#
     );
     run_osa_source(script).await.map(|_| ())
 }
@@ -289,54 +301,161 @@ pub async fn play_temp_playlist_track(persistent_id: &str) -> Result<(), String>
     let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
     let id_esc = escape_applescript_str(persistent_id);
     let script = format!(
-        r#"tell application "Music"
-    set t to first track of user playlist "{pname}" whose persistent ID is "{id_esc}"
-    play t
-end tell"#
+        r#"with timeout of 3 seconds
+    tell application "Music"
+        set t to first track of user playlist "{pname}" whose persistent ID is "{id_esc}"
+        play t
+    end tell
+end timeout"#
     );
     run_osa_source(script).await.map(|_| ())
 }
 
-pub async fn find_temp_playlist_recent(expected_title: &str) -> Result<Option<(String, String)>, String> {
+pub async fn verify_temp_playlist_track(persistent_id: &str) -> Result<bool, String> {
+    if !is_valid_persistent_id(persistent_id) {
+        return Ok(false);
+    }
+    let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
+    let id_esc = escape_applescript_str(persistent_id);
+    let script = format!(
+        r#"with timeout of 2 seconds
+    tell application "Music"
+        if not (exists user playlist "{pname}") then return "0"
+        if exists (some track of user playlist "{pname}" whose persistent ID is "{id_esc}") then
+            return "1"
+        end if
+        return "0"
+    end tell
+end timeout"#
+    );
+    Ok(run_osa_source(script).await? == "1")
+}
+
+pub async fn music_browser_window_count() -> Result<usize, String> {
+    let raw = run_osa_source(
+        r#"with timeout of 2 seconds
+    tell application "Music" to return (count of browser windows) as text
+end timeout"#
+            .to_string(),
+    )
+    .await?;
+    Ok(raw.trim().parse::<usize>().unwrap_or(0))
+}
+
+#[derive(Debug, Clone)]
+pub struct TempPlaylistTrack {
+    pub persistent_id: String,
+    pub name: String,
+    pub artist: String,
+    pub duration_ms: u64,
+}
+
+/// Fetches all tracks currently in `zzzSpotAppleCache` with metadata in a single AppleScript call.
+pub async fn load_temp_playlist_tracks_detailed() -> Result<Vec<TempPlaylistTrack>, String> {
     let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
     let script = format!(
-        r#"tell application "Music"
-    if not (exists user playlist "{pname}") then return ""
-    set pl to user playlist "{pname}"
-    set n to count of tracks of pl
-    if n = 0 then return ""
-    set startIdx to n - 3
-    if startIdx < 1 then set startIdx to 1
-    set outRows to {{}}
-    repeat with i from n to startIdx by -1
-        set t to track i of pl
-        set end of outRows to ((persistent ID of t as text) & tab & (name of t as text))
-    end repeat
-    set AppleScript's text item delimiters to linefeed
-    return outRows as text
-end tell"#
+        r#"with timeout of 2 seconds
+    tell application "Music"
+        if not (exists user playlist "{pname}") then return ""
+        set pl to user playlist "{pname}"
+        set n to count of tracks of pl
+        if n = 0 then return ""
+        set outRows to {{}}
+        repeat with i from n to 1 by -1
+            set t to track i of pl
+            set tArtist to ""
+            try
+                set tArtist to (artist of t as text)
+            end try
+            set tDur to 0
+            try
+                set tDur to duration of t
+            end try
+            set end of outRows to ((persistent ID of t as text) & tab & (name of t as text) & tab & tArtist & tab & (tDur as text))
+        end repeat
+        set AppleScript's text item delimiters to linefeed
+        return outRows as text
+    end tell
+end timeout"#
     );
     let raw = run_osa_source(script).await?;
     if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(4, '\t');
+        let pid = parts.next().unwrap_or("").trim().to_string();
+        let name = parts.next().unwrap_or("").trim().to_string();
+        let artist = parts.next().unwrap_or("").trim().to_string();
+        let dur_secs = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let duration_ms = if dur_secs.is_finite() && dur_secs > 0.0 {
+            (dur_secs * 1000.0).round() as u64
+        } else {
+            0
+        };
+        if is_valid_persistent_id(&pid) && !name.is_empty() {
+            rows.push(TempPlaylistTrack {
+                persistent_id: pid,
+                name,
+                artist,
+                duration_ms,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Scans all tracks in `zzzSpotAppleCache` and returns a matching `(persistent_id, name)` if present.
+pub async fn find_temp_playlist_match(
+    expected_title: &str,
+    expected_artist: &str,
+    expected_duration_ms: u64,
+) -> Result<Option<(String, String)>, String> {
+    let rows = load_temp_playlist_tracks_detailed().await?;
+    if rows.is_empty() {
         return Ok(None);
     }
 
     let expected_norm = normalize_title(expected_title);
-    for line in raw.lines() {
-        let Some((pid, name)) = line.split_once('\t') else {
+    let mut best: Option<(String, String, f64)> = None;
+
+    for row in rows {
+        let score = score_candidate(
+            expected_title,
+            expected_artist,
+            None,
+            expected_duration_ms,
+            &row.name,
+            &row.artist,
+            None,
+            row.duration_ms,
+        );
+        if score >= 0.78 && best.as_ref().map_or(true, |b| score > b.2) {
+            best = Some((row.persistent_id.clone(), row.name.clone(), score));
             continue;
-        };
-        let norm_name = normalize_title(name);
-        if !expected_norm.is_empty()
-            && !norm_name.is_empty()
-            && (norm_name == expected_norm
-                || norm_name.contains(&expected_norm)
-                || expected_norm.contains(&norm_name))
-        {
-            return Ok(Some((pid.trim().to_string(), name.trim().to_string())));
+        }
+        if best.is_none() && expected_artist.trim().is_empty() {
+            let norm_name = normalize_title(&row.name);
+            if !expected_norm.is_empty()
+                && !norm_name.is_empty()
+                && (norm_name == expected_norm
+                    || norm_name.contains(&expected_norm)
+                    || expected_norm.contains(&norm_name))
+            {
+                best = Some((row.persistent_id, row.name, 0.78));
+            }
         }
     }
-    Ok(None)
+
+    Ok(best.map(|(pid, name, _)| (pid, name)))
+}
+
+pub async fn find_temp_playlist_recent(expected_title: &str) -> Result<Option<(String, String)>, String> {
+    find_temp_playlist_match(expected_title, "", 0).await
 }
 
 pub async fn find_and_play_temp_playlist_recent(expected_title: &str) -> Result<Option<(String, String)>, String> {
@@ -377,6 +496,50 @@ pub async fn open_catalog_url(music_url: &str) -> Result<(), String> {
         r#"tell application "Music"
     open location "{url_esc}"
 end tell"#
+    );
+    run_osa_source(script).await.map(|_| ())
+}
+
+/// Strictly non-activating, non-unhiding URL navigation for background staging only.
+/// Uses NSWorkspaceOpenConfiguration (activates = NO) + FocusGuard so focus never shifts away from
+/// Spotify or any other foreground app, while refusing if Music.app itself is frontmost, hidden, or windowless.
+pub async fn open_catalog_url_background_safe(music_url: &str) -> Result<(), String> {
+    if !is_valid_apple_music_url(music_url) {
+        return Err(format!("Rejected non-Apple Music URL: {music_url}"));
+    }
+    if is_music_frontmost() {
+        return Err("Music.app is frontmost; skipping background navigation".to_string());
+    }
+    if is_music_hidden() {
+        return Err("Music.app is hidden; skipping background navigation to preserve hidden state".to_string());
+    }
+    if music_browser_window_count().await? == 0 {
+        return Err("Music.app has no browser windows; skipping reopen to avoid focus change".to_string());
+    }
+    let url_owned = music_url.to_string();
+    let ws_res = tokio::task::spawn_blocking(move || {
+        let c = CString::new(url_owned).map_err(|e| e.to_string())?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ok = unsafe { spotapple_open_url_background(c.as_ptr(), true, &mut err_ptr) };
+        let err_msg = take_cstr(err_ptr);
+        if ok {
+            Ok(())
+        } else {
+            Err(err_msg.unwrap_or_else(|| "NSWorkspace background open failed".to_string()))
+        }
+    })
+    .await
+    .map_err(|e| format!("NSWorkspace worker join error: {e}"))?;
+
+    if ws_res.is_ok() {
+        return Ok(());
+    }
+
+    let url_esc = escape_applescript_str(music_url);
+    let script = format!(
+        r#"with timeout of 2 seconds
+    tell application "Music" to open location "{url_esc}"
+end timeout"#
     );
     run_osa_source(script).await.map(|_| ())
 }
@@ -462,10 +625,10 @@ mod tests {
     #[test]
     fn side_by_side_layout_is_non_overlapping_and_resizable() {
         let layout = compute_side_by_side_layout();
-        assert!(layout.spotify_w >= 540);
+        assert!(layout.spotify_w >= 560);
         assert!(layout.spotify_h >= 300);
-        assert!(layout.mini_w >= 280);
-        assert!(layout.mini_h >= 220);
-        assert!(layout.mini_x > layout.spotify_x + layout.spotify_w);
+        assert!(layout.music_w >= 980);
+        assert!(layout.music_h >= 300);
+        assert!(layout.music_x >= layout.spotify_x);
     }
 }
