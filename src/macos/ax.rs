@@ -287,7 +287,7 @@ fn is_track_container(role: &str, id: Option<&str>, desc: Option<&str>) -> bool 
 }
 
 fn classify_header_play_button(id: Option<&str>, title: Option<&str>, desc: Option<&str>) -> bool {
-    if id == Some("play") {
+    if matches!(id, Some("play" | "playBtn")) {
         return true;
     }
     let t = title.unwrap_or("").trim();
@@ -627,11 +627,22 @@ fn ax_perform(el: AXUIElementRef, action_name: &str) -> AXError {
     unsafe { AXUIElementPerformAction(el, action.as_ptr()) }
 }
 
-fn ax_set_selected(el: AXUIElementRef) -> AXError {
-    let Some(attr) = cf_str("AXSelected") else {
+fn ax_set_bool(el: AXUIElementRef, attr_name: &str) -> AXError {
+    let Some(attr) = cf_str(attr_name) else {
         return -1;
     };
     unsafe { AXUIElementSetAttributeValue(el, attr.as_ptr(), kCFBooleanTrue) }
+}
+
+fn ax_set_selected(el: AXUIElementRef) -> AXError {
+    ax_set_bool(el, "AXSelected")
+}
+
+fn ax_set_string(el: AXUIElementRef, attr_name: &str, value: &str) -> AXError {
+    let (Some(attr), Some(val)) = (cf_str(attr_name), cf_str(value)) else {
+        return -1;
+    };
+    unsafe { AXUIElementSetAttributeValue(el, attr.as_ptr(), val.as_ptr()) }
 }
 
 pub fn is_process_trusted() -> bool {
@@ -741,6 +752,7 @@ fn run_catalog_row_action(
         return Err(AxPlayError::NotTrusted);
     }
 
+    let _focus_guard = applescript::FocusGuard::enter();
     applescript::ensure_music_window_visible_background();
 
     let pid = find_music_pid()
@@ -1054,6 +1066,275 @@ fn try_trigger_in_window(
     ))
 }
 
+fn find_first_matching_bounded<F>(
+    root: AXUIElementRef,
+    depth: usize,
+    max_depth: usize,
+    pred: &F,
+) -> Option<CfRef>
+where
+    F: Fn(AXUIElementRef) -> bool,
+{
+    if depth > max_depth {
+        return None;
+    }
+    if pred(root) {
+        return unsafe { CfRef::from_borrowed(root) };
+    }
+    let role = ax_role(root).unwrap_or_default();
+    if depth > 3 && matches!(role.as_str(), "AXTable" | "AXOutline") {
+        return None;
+    }
+    for child in ax_children(root) {
+        if let Some(hit) = find_first_matching_bounded(child.as_ptr(), depth + 1, max_depth, pred) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn select_sidebar_search_row(win: AXUIElementRef) -> bool {
+    let Some(outline) = find_first_matching_bounded(win, 0, 6, &|el| {
+        ax_role(el).as_deref() == Some("AXOutline")
+    }) else {
+        return false;
+    };
+    for row in ax_children(outline.as_ptr()) {
+        if ax_role(row.as_ptr()).as_deref() != Some("AXRow") {
+            continue;
+        }
+        let mut texts = Vec::new();
+        for cell in ax_children(row.as_ptr()) {
+            for item in ax_children(cell.as_ptr()) {
+                if let Some(v) = ax_attr_string(item.as_ptr(), "AXValue")
+                    .or_else(|| ax_desc(item.as_ptr()))
+                {
+                    texts.push(v);
+                }
+            }
+        }
+        if texts.iter().any(|t| t.trim().eq_ignore_ascii_case("search")) {
+            return ax_set_selected(row.as_ptr()) == 0;
+        }
+    }
+    false
+}
+
+fn collect_search_lockups(root: AXUIElementRef, out: &mut Vec<CfRef>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    if let Some(id) = ax_identifier(root) {
+        if id.contains("Music.shelfItem.TrackLockup[")
+            || id.contains("Music.shelfItem.TopSearchLockup[")
+        {
+            if let Some(cloned) = unsafe { CfRef::from_borrowed(root) } {
+                out.push(cloned);
+            }
+            return;
+        }
+    }
+    for child in ax_children(root) {
+        collect_search_lockups(child.as_ptr(), out, depth + 1);
+    }
+}
+
+fn extract_lockup_id(ax_id: &str) -> Option<u64> {
+    let start = ax_id.find("[id=")? + 4;
+    let digits: String = ax_id[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+fn score_search_lockup(
+    ax_id: &str,
+    title_attr: &str,
+    expected_catalog_id: Option<u64>,
+    norm_target: &str,
+    norm_artist: &str,
+) -> i32 {
+    if let (Some(want_id), Some(got_id)) = (expected_catalog_id, extract_lockup_id(ax_id)) {
+        if want_id == got_id {
+            return 1_000;
+        }
+    }
+
+    let is_song_lockup = ax_id.contains("TrackLockup") || title_attr.contains(", Song");
+    if !is_song_lockup {
+        return 0;
+    }
+
+    let cleaned = title_attr.replace(", Song", "");
+    let (cand_title, cand_artist) = cleaned
+        .split_once(',')
+        .map(|(a, b)| (a.trim(), b.trim()))
+        .unwrap_or((cleaned.trim(), ""));
+
+    let nt = normalize_title(cand_title);
+    if nt.is_empty() {
+        return 0;
+    }
+    let mut score = if nt == norm_target {
+        100
+    } else if nt.len() >= 3
+        && norm_target.len() >= 3
+        && (nt.contains(norm_target) || norm_target.contains(&nt))
+    {
+        60
+    } else {
+        return 0;
+    };
+
+    let na = normalize_title(cand_artist);
+    if !norm_artist.is_empty()
+        && !na.is_empty()
+        && (na.contains(norm_artist) || norm_artist.contains(&na))
+    {
+        score += 30;
+    }
+    if ax_id.contains("TopSearchLockup") {
+        score += 5;
+    }
+    score
+}
+
+/// Controls Music.app's native Search UI in the background without stealing focus.
+/// Useful both as an offline/403 catalog search fallback and direct TrackLockup playback trigger.
+pub fn search_catalog_lockup_play_blocking(
+    query: &str,
+    expected_title: &str,
+    expected_artist: &str,
+    expected_catalog_id: Option<u64>,
+    active_gen: &AtomicU64,
+    my_gen: u64,
+) -> Result<CatalogPlayTrigger, AxPlayError> {
+    if !is_process_trusted() {
+        return Err(AxPlayError::NotTrusted);
+    }
+
+    let _focus_guard = applescript::FocusGuard::enter();
+    applescript::ensure_music_window_visible_background();
+
+    let pid = find_music_pid()
+        .ok_or_else(|| AxPlayError::Other("Music.app process not found".to_string()))?;
+    let app = unsafe { CfRef::from_owned(AXUIElementCreateApplication(pid)) }
+        .ok_or_else(|| AxPlayError::Other("Failed to create AXUIElement for Music.app".to_string()))?;
+    unsafe { AXUIElementSetMessagingTimeout(app.as_ptr(), 0.45) };
+
+    let windows = collect_candidate_windows(app.as_ptr());
+    let win = windows
+        .first()
+        .ok_or_else(|| AxPlayError::Other("No Music.app window available for background search".to_string()))?;
+
+    if !select_sidebar_search_row(win.as_ptr()) {
+        // Fallback: trigger View -> Find via MenuBar if sidebar is hidden/collapsed.
+        if let Some(mb) = ax_attr(app.as_ptr(), "AXMenuBar") {
+            if let Some(find_item) = find_first_matching_bounded(mb.as_ptr(), 0, 5, &|el| {
+                ax_role(el).as_deref() == Some("AXMenuItem")
+                    && ax_title(el)
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("Find"))
+            }) {
+                let _ = ax_perform(find_item.as_ptr(), "AXPress");
+            }
+        }
+    }
+
+    let mut sf: Option<CfRef> = None;
+    for _ in 0..16 {
+        if active_gen.load(Ordering::Acquire) != my_gen {
+            return Err(AxPlayError::Cancelled);
+        }
+        sf = find_first_matching_bounded(win.as_ptr(), 0, 8, &|el| {
+            ax_attr_string(el, "AXSubrole").as_deref() == Some("AXSearchField")
+                && ax_identifier(el).as_deref() != Some("filterField")
+        });
+        if sf.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    let sf = sf.ok_or_else(|| {
+        AxPlayError::Other("Could not locate Music.app global AXSearchField".to_string())
+    })?;
+
+    if let Some(scope_group) = find_first_matching_bounded(win.as_ptr(), 0, 8, &|el| {
+        ax_identifier(el).as_deref() == Some("UIA.Music.Search.Scope")
+    }) {
+        for btn in ax_children(scope_group.as_ptr()) {
+            if ax_desc(btn.as_ptr())
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("Apple Music"))
+            {
+                let _ = ax_perform(btn.as_ptr(), "AXPress");
+                break;
+            }
+        }
+    }
+
+    let _ = ax_set_bool(sf.as_ptr(), "AXFocused");
+    if ax_set_string(sf.as_ptr(), "AXValue", query) != 0 {
+        return Err(AxPlayError::Other("Failed to set AXValue on Music.app search field".to_string()));
+    }
+    let _ = applescript::post_return_to_pid(pid);
+    let _ = ax_perform(sf.as_ptr(), "AXConfirm");
+    std::thread::sleep(Duration::from_millis(140));
+
+    let norm_target = normalize_title(expected_title);
+    let norm_artist = normalize_title(expected_artist);
+    let deadline = Instant::now() + Duration::from_millis(5500);
+
+    loop {
+        if active_gen.load(Ordering::Acquire) != my_gen {
+            return Err(AxPlayError::Cancelled);
+        }
+
+        if let Some(page) = find_first_matching_bounded(win.as_ptr(), 0, 7, &|el| {
+            ax_identifier(el)
+                .as_deref()
+                .is_some_and(|id| id.starts_with("Music.page"))
+        }) {
+            let mut lockups = Vec::new();
+            collect_search_lockups(page.as_ptr(), &mut lockups, 0);
+
+            let mut best_el: Option<CfRef> = None;
+            let mut best_score = 0i32;
+            for item in lockups {
+                let id = ax_identifier(item.as_ptr()).unwrap_or_default();
+                let title = ax_title(item.as_ptr()).unwrap_or_default();
+                let score = score_search_lockup(
+                    &id,
+                    &title,
+                    expected_catalog_id,
+                    &norm_target,
+                    &norm_artist,
+                );
+                if score > best_score {
+                    best_score = score;
+                    best_el = Some(item);
+                }
+            }
+
+            if best_score >= 60 {
+                if let Some(target) = best_el {
+                    if ax_perform(target.as_ptr(), "AXPress") == 0 {
+                        return Ok(CatalogPlayTrigger::StartedDirect);
+                    }
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(AxPlayError::Other(format!(
+                "Timed out waiting for '{expected_title}' in Music.app search results"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(45));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,6 +1395,40 @@ mod tests {
             RowButtonKind::Other
         );
         assert!(classify_header_play_button(Some("play"), Some("Reproducir"), Some("reproducir")));
+        assert!(classify_header_play_button(Some("playBtn"), Some("Play"), Some("play")));
+    }
+
+    #[test]
+    fn scores_search_lockups_by_id_or_title_and_artist() {
+        assert_eq!(
+            score_search_lockup(
+                "Music.shelfItem.TrackLockup[id=697195462,parentId=track-section-song]",
+                "One More Time, Daft Punk",
+                Some(697195462),
+                "one more time",
+                "daft punk",
+            ),
+            1000
+        );
+        assert!(
+            score_search_lockup(
+                "Music.shelfItem.TrackLockup[id=697195462,parentId=track-section-song]",
+                "One More Time, Daft Punk",
+                None,
+                "one more time",
+                "daft punk",
+            ) >= 130
+        );
+        assert_eq!(
+            score_search_lockup(
+                "Music.shelfItem.SquareLockup[id=697194953,parentId=square-section-album]",
+                "Discovery, Daft Punk",
+                None,
+                "discovery",
+                "daft punk",
+            ),
+            0
+        );
     }
 
     #[test]

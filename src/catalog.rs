@@ -1,9 +1,12 @@
 use crate::normalize::{normalize_title, score_candidate, split_artists};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogMatch {
@@ -40,11 +43,25 @@ struct ItunesItem {
     is_streamable: Option<bool>,
 }
 
+#[derive(Debug, Clone)]
+struct CandidateMeta {
+    track_id: u64,
+    collection_id: u64,
+    track_name: String,
+    artist_name: String,
+    album_name: Option<String>,
+    duration_ms: u64,
+    web_url: Option<String>,
+}
+
+pub type AmpTokenCache = Arc<RwLock<Option<String>>>;
+
 pub struct CatalogResolver {
     client: reqwest::Client,
     country: String,
     cache_path: PathBuf,
     cache: HashMap<String, CatalogMatch>,
+    amp_token: AmpTokenCache,
     dirty: bool,
 }
 
@@ -69,6 +86,7 @@ impl CatalogResolver {
             country,
             cache_path,
             cache,
+            amp_token: Arc::new(RwLock::new(None)),
             dirty: false,
         }
     }
@@ -81,16 +99,34 @@ impl CatalogResolver {
         &self.country
     }
 
-    /// Warms up TCP/TLS/HTTP2 connection to iTunes Search in the background so first search is fast.
+    pub fn amp_token(&self) -> AmpTokenCache {
+        Arc::clone(&self.amp_token)
+    }
+
+    /// Warms up public AMP bearer token + HTTP/2 connection pools in the background so first search is fast.
     pub fn spawn_warmup(&self) {
         let client = self.client.clone();
         let country = self.country.clone();
+        let amp_token = Arc::clone(&self.amp_token);
         tokio::spawn(async move {
-            let _ = client
+            let amp_fut = async {
+                if let Some(tok) = get_or_fetch_amp_token(&client, &amp_token, false).await {
+                    let cc = country.to_ascii_lowercase();
+                    let _ = client
+                        .get(format!("https://amp-api.music.apple.com/v1/catalog/{cc}/search"))
+                        .query(&[("term", "music"), ("types", "songs"), ("limit", "1"), ("l", "en-US")])
+                        .bearer_auth(&tok)
+                        .header("Origin", "https://music.apple.com")
+                        .header("Referer", "https://music.apple.com/")
+                        .send()
+                        .await;
+                }
+            };
+            let itunes_fut = client
                 .get("https://itunes.apple.com/search")
                 .query(&[("term", "music"), ("country", country.as_str()), ("entity", "song"), ("limit", "1")])
-                .send()
-                .await;
+                .send();
+            let _ = tokio::join!(amp_fut, itunes_fut);
         });
     }
 
@@ -164,9 +200,10 @@ impl CatalogResolver {
     }
 }
 
-/// Performs lock-free remote resolution against iTunes Search + Apple Music storefront search.
+/// Performs lock-free remote resolution against AMP API, iTunes Search, and Apple Music storefront SSR JSON.
 pub async fn resolve_remote(
     client: &reqwest::Client,
+    amp_token: &AmpTokenCache,
     country: &str,
     title: &str,
     artist: &str,
@@ -192,9 +229,10 @@ pub async fn resolve_remote(
         format!("{} {primary_artist}", title.trim())
     };
 
-    // Fast path: cleaned title + primary artist (limit=25 handles crowded common titles).
-    let primary_res = search_itunes(
+    // Fast path: single-hop amp-api catalog search (~6.5 KB JSON, no lookup round-trip).
+    let amp_res = search_amp_api(
         client,
+        amp_token,
         country,
         &clean_query,
         title,
@@ -204,11 +242,11 @@ pub async fn resolve_remote(
     )
     .await;
 
-    let mut primary_err: Option<String> = None;
-    let mut best = match primary_res {
+    let mut amp_err: Option<String> = None;
+    let mut best = match amp_res {
         Ok(m) => m,
         Err(e) => {
-            primary_err = Some(e);
+            amp_err = Some(e);
             None
         }
     };
@@ -217,33 +255,49 @@ pub async fn resolve_remote(
         return Ok(best);
     }
 
-    // Fallback tier: try raw query, title-only (catches swapped co-artists / aliases),
-    // and Apple Music storefront web search (catches brand-new releases & iTunes API 403 rate limits) in parallel.
-    let raw_diff = !raw_query.is_empty() && raw_query.to_ascii_lowercase() != clean_query.to_ascii_lowercase();
+    // Fallback tier: try iTunes Search, alternate queries, and Apple Music storefront SSR JSON in parallel.
+    let raw_diff = !raw_query.is_empty()
+        && raw_query.to_ascii_lowercase() != clean_query.to_ascii_lowercase();
     let title_only = if clean_title.is_empty() {
         title.trim().to_string()
     } else {
         clean_title.clone()
     };
 
+    let amp_ok = amp_err.is_none();
+    let itunes_clean_fut = async {
+        search_itunes(client, country, &clean_query, title, artist, album, duration_ms).await
+    };
     let raw_fut = async {
-        if raw_diff && primary_err.is_none() {
+        if !raw_diff {
+            return None;
+        }
+        if amp_ok {
+            search_amp_api(client, amp_token, country, &raw_query, title, artist, album, duration_ms)
+                .await
+                .ok()
+                .flatten()
+        } else {
             search_itunes(client, country, &raw_query, title, artist, album, duration_ms)
                 .await
                 .ok()
                 .flatten()
-        } else {
-            None
         }
     };
     let title_only_fut = async {
-        if !primary_artist.is_empty() && !title_only.is_empty() && primary_err.is_none() {
-            search_itunes(client, country, &title_only, title, artist, album, duration_ms)
+        if primary_artist.is_empty() || title_only.is_empty() {
+            return None;
+        }
+        if amp_ok {
+            search_amp_api(client, amp_token, country, &title_only, title, artist, album, duration_ms)
                 .await
                 .ok()
                 .flatten()
         } else {
-            None
+            search_itunes(client, country, &title_only, title, artist, album, duration_ms)
+                .await
+                .ok()
+                .flatten()
         }
     };
     let web_fut = async {
@@ -257,8 +311,19 @@ pub async fn resolve_remote(
         }
     };
 
-    let (r_raw, r_title, r_web) = tokio::join!(raw_fut, title_only_fut, web_fut);
-    for cand in [r_raw, r_title, r_web].into_iter().flatten() {
+    let (r_itunes_clean, r_raw, r_title, r_web) =
+        tokio::join!(itunes_clean_fut, raw_fut, title_only_fut, web_fut);
+
+    let mut fallback_err: Option<String> = None;
+    let itunes_hit = match r_itunes_clean {
+        Ok(m) => m,
+        Err(e) => {
+            fallback_err = Some(e);
+            None
+        }
+    };
+
+    for cand in [itunes_hit, r_raw, r_title, r_web].into_iter().flatten() {
         if best.as_ref().map_or(true, |b| cand.score > b.score) {
             best = Some(cand);
         }
@@ -268,11 +333,308 @@ pub async fn resolve_remote(
         if found.score >= 0.64 {
             return Ok(Some(found));
         }
-    } else if let Some(err) = primary_err {
+    } else if let Some(err) = fallback_err.or(amp_err) {
         return Err(err);
     }
 
     Ok(None)
+}
+
+fn extract_bundle_path_from_html(html: &str) -> Option<&str> {
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find("/assets/index") {
+        let start = pos + rel;
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| matches!(c, '"' | '\'' | ' ' | '>' | '<' | '\\'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        if candidate.ends_with(".js") {
+            return Some(candidate);
+        }
+        pos = start + "/assets/index".len();
+    }
+    None
+}
+
+fn is_jwt_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn extract_jwt_from_js(js: &str) -> Option<String> {
+    let bytes = js.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = js[pos..].find("eyJ") {
+        let start = pos + rel;
+        let mut i = start;
+        while i < bytes.len() && is_jwt_char(bytes[i]) {
+            i += 1;
+        }
+        let seg1_len = i - start;
+        if seg1_len >= 12 && i < bytes.len() && bytes[i] == b'.' && js[i + 1..].starts_with("eyJ") {
+            i += 1;
+            let s2 = i;
+            while i < bytes.len() && is_jwt_char(bytes[i]) {
+                i += 1;
+            }
+            let seg2_len = i - s2;
+            if seg2_len >= 16 && i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                let s3 = i;
+                while i < bytes.len() && is_jwt_char(bytes[i]) {
+                    i += 1;
+                }
+                if i - s3 >= 24 {
+                    return Some(js[start..i].to_string());
+                }
+            }
+        }
+        pos = start + 3;
+    }
+    None
+}
+
+async fn get_or_fetch_amp_token(
+    client: &reqwest::Client,
+    cache: &AmpTokenCache,
+    force_refresh: bool,
+) -> Option<String> {
+    if !force_refresh {
+        if let Some(tok) = cache.read().await.clone() {
+            return Some(tok);
+        }
+    }
+
+    let html = client
+        .get("https://music.apple.com/us/browse")
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let bundle_path = extract_bundle_path_from_html(&html)?;
+    let bundle_url = format!("https://music.apple.com{bundle_path}");
+    let js = client.get(&bundle_url).send().await.ok()?.text().await.ok()?;
+    let tok = extract_jwt_from_js(&js)?;
+    *cache.write().await = Some(tok.clone());
+    Some(tok)
+}
+
+async fn search_amp_api(
+    client: &reqwest::Client,
+    amp_token: &AmpTokenCache,
+    country: &str,
+    term: &str,
+    sp_title: &str,
+    sp_artist: &str,
+    sp_album: Option<&str>,
+    sp_duration_ms: u64,
+) -> Result<Option<CatalogMatch>, String> {
+    let cc = country.to_ascii_lowercase();
+    let mut token = get_or_fetch_amp_token(client, amp_token, false)
+        .await
+        .ok_or_else(|| "Could not obtain public Apple Music web token".to_string())?;
+
+    for attempt in 0..2 {
+        let resp = client
+            .get(format!("https://amp-api.music.apple.com/v1/catalog/{cc}/search"))
+            .query(&[("term", term), ("types", "songs"), ("limit", "15"), ("l", "en-US")])
+            .bearer_auth(&token)
+            .header("Origin", "https://music.apple.com")
+            .header("Referer", "https://music.apple.com/")
+            .send()
+            .await
+            .map_err(|e| format!("AMP API request error: {e}"))?;
+
+        if (resp.status().as_u16() == 401 || resp.status().as_u16() == 403) && attempt == 0 {
+            if let Some(fresh) = get_or_fetch_amp_token(client, amp_token, true).await {
+                token = fresh;
+                continue;
+            }
+        }
+        if !resp.status().is_success() {
+            return Err(format!("AMP API HTTP {}", resp.status()));
+        }
+
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("AMP API JSON decode error: {e}"))?;
+        let candidates = parse_amp_api_candidates(&body);
+        return Ok(pick_best_from_candidates(
+            country,
+            candidates,
+            sp_title,
+            sp_artist,
+            sp_album,
+            sp_duration_ms,
+        ));
+    }
+
+    Ok(None)
+}
+
+fn extract_collection_id_from_url(url: &str) -> u64 {
+    let without_query = url.split('?').next().unwrap_or(url);
+    for seg in without_query.rsplit('/') {
+        let trimmed = seg.strip_prefix("id").unwrap_or(seg);
+        if trimmed.len() >= 5 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(id) = trimmed.parse::<u64>() {
+                return id;
+            }
+        }
+    }
+    0
+}
+
+fn parse_amp_api_candidates(body: &Value) -> Vec<CandidateMeta> {
+    let mut out = Vec::new();
+    let Some(items) = body
+        .pointer("/results/songs/data")
+        .and_then(|v| v.as_array())
+    else {
+        return out;
+    };
+
+    for item in items {
+        let Some(track_id) = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(attrs) = item.get("attributes") else {
+            continue;
+        };
+        let Some(track_name) = attrs.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(artist_name) = attrs.get("artistName").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let web_url = attrs.get("url").and_then(|v| v.as_str()).map(str::to_string);
+        let collection_id = web_url
+            .as_deref()
+            .map(extract_collection_id_from_url)
+            .unwrap_or(0);
+        let album_name = attrs
+            .get("albumName")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let duration_ms = attrs
+            .get("durationInMillis")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        out.push(CandidateMeta {
+            track_id,
+            collection_id,
+            track_name: track_name.to_string(),
+            artist_name: artist_name.to_string(),
+            album_name,
+            duration_ms,
+            web_url,
+        });
+    }
+    out
+}
+
+fn collect_ssr_song_nodes(node: &Value, seen: &mut HashSet<u64>, out: &mut Vec<CandidateMeta>) {
+    if out.len() >= 25 {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(cd) = map.get("contentDescriptor").and_then(|v| v.as_object()) {
+                if cd.get("kind").and_then(|v| v.as_str()) == Some("song") {
+                    let track_id = cd
+                        .get("identifiers")
+                        .and_then(|v| v.get("storeAdamID"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok());
+                    let title = map.get("title").and_then(|v| v.as_str());
+                    let web_url = cd.get("url").and_then(|v| v.as_str());
+                    if let (Some(track_id), Some(title), Some(web_url)) = (track_id, title, web_url) {
+                        let artist_from_links = map
+                            .get("subtitleLinks")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.get("title").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let artist = if !artist_from_links.is_empty() {
+                            artist_from_links
+                        } else if let Some(sub) = map.get("subtitle").and_then(|v| v.as_str()) {
+                            let clean = sub
+                                .split('\u{00b7}')
+                                .last()
+                                .unwrap_or(sub)
+                                .trim_matches(|c: char| c.is_whitespace() || c == '\u{202f}');
+                            clean.to_string()
+                        } else {
+                            String::new()
+                        };
+
+                        if !artist.is_empty() && seen.insert(track_id) {
+                            let duration_ms = map
+                                .get("duration")
+                                .and_then(|v| v.as_u64())
+                                .map(|d| if d < 2_000 { d * 1000 } else { d })
+                                .unwrap_or(0);
+                            out.push(CandidateMeta {
+                                track_id,
+                                collection_id: extract_collection_id_from_url(web_url),
+                                track_name: title.to_string(),
+                                artist_name: artist,
+                                album_name: None,
+                                duration_ms,
+                                web_url: Some(web_url.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_ssr_song_nodes(v, seen, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_ssr_song_nodes(v, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_serialized_server_data_candidates(html: &str) -> Vec<CandidateMeta> {
+    let id_pos = html
+        .find(r#"id="serialized-server-data""#)
+        .or_else(|| html.find("id='serialized-server-data'"));
+    let Some(id_pos) = id_pos else {
+        return Vec::new();
+    };
+    let Some(gt_rel) = html[id_pos..].find('>') else {
+        return Vec::new();
+    };
+    let json_start = id_pos + gt_rel + 1;
+    let Some(end_rel) = html[json_start..].find("</script>") else {
+        return Vec::new();
+    };
+    let raw_json = html[json_start..json_start + end_rel].trim();
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    collect_ssr_song_nodes(&val, &mut seen, &mut out);
+    out
 }
 
 async fn search_itunes(
@@ -306,7 +668,7 @@ async fn search_itunes(
         .await
         .map_err(|e| format!("iTunes Search JSON decode error: {e}"))?;
 
-    Ok(pick_best_from_items(
+    Ok(pick_best_from_itunes_items(
         country,
         payload.results,
         sp_title,
@@ -342,6 +704,23 @@ async fn search_apple_music_web(
         .await
         .map_err(|e| format!("Apple Music web body error: {e}"))?;
 
+    // Fast SSR path: parse embedded serialized-server-data directly without a second iTunes lookup hop.
+    let ssr_candidates = parse_serialized_server_data_candidates(&html);
+    if !ssr_candidates.is_empty() {
+        if let Some(best) = pick_best_from_candidates(
+            country,
+            ssr_candidates,
+            sp_title,
+            sp_artist,
+            sp_album,
+            sp_duration_ms,
+        ) {
+            if best.score >= 0.72 {
+                return Ok(Some(best));
+            }
+        }
+    }
+
     let ids = extract_song_ids_from_apple_html(&html, 15);
     if ids.is_empty() {
         return Ok(None);
@@ -364,7 +743,7 @@ async fn search_apple_music_web(
         .await
         .map_err(|e| format!("iTunes lookup JSON error: {e}"))?;
 
-    Ok(pick_best_from_items(
+    Ok(pick_best_from_itunes_items(
         country,
         payload.results,
         sp_title,
@@ -398,7 +777,34 @@ fn extract_song_ids_from_apple_html(html: &str, limit: usize) -> Vec<String> {
     ids
 }
 
-fn pick_best_from_items(
+fn to_music_scheme_url(country: &str, track_id: u64, collection_id: u64, web_url: Option<String>) -> String {
+    let cc = country.to_ascii_lowercase();
+    let fallback_url = if collection_id > 0 {
+        format!("music://music.apple.com/{cc}/album/{collection_id}?i={track_id}")
+    } else {
+        format!("music://music.apple.com/{cc}/song/{track_id}")
+    };
+    web_url
+        .and_then(|u| {
+            let candidate = if let Some(rest) = u.strip_prefix("https://") {
+                format!("music://{rest}")
+            } else if let Some(rest) = u.strip_prefix("http://") {
+                format!("music://{rest}")
+            } else {
+                u
+            };
+            if candidate.starts_with("music://music.apple.com/")
+                || candidate.starts_with("music://itunes.apple.com/")
+            {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(fallback_url)
+}
+
+fn pick_best_from_itunes_items(
     country: &str,
     items: Vec<ItunesItem>,
     sp_title: &str,
@@ -406,70 +812,72 @@ fn pick_best_from_items(
     sp_album: Option<&str>,
     sp_duration_ms: u64,
 ) -> Option<CatalogMatch> {
-    let cc = country.to_ascii_lowercase();
+    let candidates = items
+        .into_iter()
+        .filter_map(|item| {
+            if let Some(ref w) = item.wrapper_type {
+                if w != "track" {
+                    return None;
+                }
+            }
+            if let Some(ref k) = item.kind {
+                if k != "song" {
+                    return None;
+                }
+            }
+            if item.is_streamable == Some(false) {
+                return None;
+            }
+            Some(CandidateMeta {
+                track_id: item.track_id?,
+                collection_id: item.collection_id?,
+                track_name: item.track_name?,
+                artist_name: item.artist_name?,
+                album_name: item.collection_name,
+                duration_ms: item.track_time_millis.unwrap_or(0),
+                web_url: item.track_view_url,
+            })
+        })
+        .collect();
+
+    pick_best_from_candidates(
+        country,
+        candidates,
+        sp_title,
+        sp_artist,
+        sp_album,
+        sp_duration_ms,
+    )
+}
+
+fn pick_best_from_candidates(
+    country: &str,
+    candidates: Vec<CandidateMeta>,
+    sp_title: &str,
+    sp_artist: &str,
+    sp_album: Option<&str>,
+    sp_duration_ms: u64,
+) -> Option<CatalogMatch> {
     let mut best: Option<CatalogMatch> = None;
 
-    for item in items {
-        if let Some(ref w) = item.wrapper_type {
-            if w != "track" {
-                continue;
-            }
-        }
-        if let Some(ref k) = item.kind {
-            if k != "song" {
-                continue;
-            }
-        }
-        let (Some(track_id), Some(collection_id), Some(track_name), Some(artist_name)) = (
-            item.track_id,
-            item.collection_id,
-            item.track_name,
-            item.artist_name,
-        ) else {
-            continue;
-        };
-        if item.is_streamable == Some(false) {
-            continue;
-        }
-        let cand_dur = item.track_time_millis.unwrap_or(0);
+    for item in candidates {
         let score = score_candidate(
             sp_title,
             sp_artist,
             sp_album,
             sp_duration_ms,
-            &track_name,
-            &artist_name,
-            item.collection_name.as_deref(),
-            cand_dur,
+            &item.track_name,
+            &item.artist_name,
+            item.album_name.as_deref(),
+            item.duration_ms,
         );
-        let fallback_url =
-            format!("music://music.apple.com/{cc}/album/{collection_id}?i={track_id}");
-        let music_url = item
-            .track_view_url
-            .and_then(|u| {
-                let candidate = if let Some(rest) = u.strip_prefix("https://") {
-                    format!("music://{rest}")
-                } else if let Some(rest) = u.strip_prefix("http://") {
-                    format!("music://{rest}")
-                } else {
-                    u
-                };
-                if candidate.starts_with("music://music.apple.com/")
-                    || candidate.starts_with("music://itunes.apple.com/")
-                {
-                    Some(candidate)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(fallback_url);
-
+        let music_url = to_music_scheme_url(country, item.track_id, item.collection_id, item.web_url);
         let candidate = CatalogMatch {
-            track_id,
-            collection_id,
-            track_name,
-            artist_name,
-            duration_ms: cand_dur,
+            track_id: item.track_id,
+            collection_id: item.collection_id,
+            track_name: item.track_name,
+            artist_name: item.artist_name,
+            duration_ms: item.duration_ms,
             music_url,
             score,
         };
@@ -491,5 +899,58 @@ mod tests {
         let sample = r#"{"url":"https://music.apple.com/in/album/test/123?i=6831822544"},{"url":"https://music.apple.com/in/album/test/123?i=6831822544"},{"url":"https://music.apple.com/in/album/other/999?i=1600773036"}"#;
         let ids = extract_song_ids_from_apple_html(sample, 10);
         assert_eq!(ids, vec!["6831822544", "1600773036"]);
+    }
+
+    #[test]
+    fn extracts_bundle_path_and_jwt_token() {
+        let html = r#"<script type="module" crossorigin src="/assets/index~B8RKPfmaCI.js"></script>"#;
+        assert_eq!(
+            extract_bundle_path_from_html(html),
+            Some("/assets/index~B8RKPfmaCI.js")
+        );
+        let js = r#"const token="eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJBTVBTestPayload1234567890.SigPartAbCdEfGhIjKlMnOpQrStUvWxYz";"#;
+        assert!(extract_jwt_from_js(js).is_some_and(|t| t.starts_with("eyJhbGci")));
+    }
+
+    #[test]
+    fn parses_amp_api_and_ssr_candidates() {
+        let amp_json: Value = serde_json::json!({
+            "results": {
+                "songs": {
+                    "data": [{
+                        "id": "697195462",
+                        "attributes": {
+                            "name": "One More Time",
+                            "artistName": "Daft Punk",
+                            "albumName": "Discovery",
+                            "durationInMillis": 320357,
+                            "url": "https://music.apple.com/us/album/one-more-time/697194953?i=697195462"
+                        }
+                    }]
+                }
+            }
+        });
+        let amp_cands = parse_amp_api_candidates(&amp_json);
+        assert_eq!(amp_cands.len(), 1);
+        assert_eq!(amp_cands[0].collection_id, 697194953);
+        let best = pick_best_from_candidates(
+            "US",
+            amp_cands,
+            "One More Time",
+            "Daft Punk",
+            Some("Discovery"),
+            320_000,
+        )
+        .expect("should match AMP candidate");
+        assert!(best.score > 0.95);
+        assert_eq!(
+            best.music_url,
+            "music://music.apple.com/us/album/one-more-time/697194953?i=697195462"
+        );
+
+        let ssr_html = r#"<script type="application/json" id="serialized-server-data">[{"items":[{"id":"track-section - song - 697195462","title":"One More Time","subtitleLinks":[{"title":"Daft Punk"}],"contentDescriptor":{"kind":"song","identifiers":{"storeAdamID":"697195462"},"url":"https://music.apple.com/us/album/one-more-time/697194953?i=697195462"}}]}]</script>"#;
+        let ssr_cands = parse_serialized_server_data_candidates(ssr_html);
+        assert_eq!(ssr_cands.len(), 1);
+        assert_eq!(ssr_cands[0].artist_name, "Daft Punk");
     }
 }

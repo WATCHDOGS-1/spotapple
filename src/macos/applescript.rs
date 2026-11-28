@@ -25,7 +25,39 @@ extern "C" {
     fn spotapple_osa_cached(kind: i32, err_out: *mut *mut c_char) -> *mut c_char;
     fn spotapple_is_music_frontmost() -> bool;
     fn spotapple_ensure_music_unhidden();
+    fn spotapple_focus_guard_begin() -> *mut std::ffi::c_void;
+    fn spotapple_focus_guard_end(raw_token: *mut std::ffi::c_void);
+    fn spotapple_open_url_background(
+        url_utf8: *const c_char,
+        restore_focus: bool,
+        err_out: *mut *mut c_char,
+    ) -> bool;
+    fn spotapple_post_return_to_pid(pid: i32) -> bool;
     fn spotapple_free_cstr(p: *mut c_char);
+}
+
+pub struct FocusGuard {
+    token: *mut std::ffi::c_void,
+}
+
+impl FocusGuard {
+    pub fn enter() -> Self {
+        let token = unsafe { spotapple_focus_guard_begin() };
+        Self { token }
+    }
+}
+
+impl Drop for FocusGuard {
+    fn drop(&mut self) {
+        if !self.token.is_null() {
+            unsafe { spotapple_focus_guard_end(self.token) };
+            self.token = std::ptr::null_mut();
+        }
+    }
+}
+
+pub fn post_return_to_pid(pid: i32) -> bool {
+    unsafe { spotapple_post_return_to_pid(pid) }
 }
 
 pub fn is_music_frontmost() -> bool {
@@ -274,10 +306,29 @@ pub async fn open_catalog_url(music_url: &str) -> Result<(), String> {
         return Err(format!("Rejected non-Apple Music URL: {music_url}"));
     }
     ensure_music_window_visible_background();
+
+    let url_owned = music_url.to_string();
+    let ws_res = tokio::task::spawn_blocking(move || {
+        let c = CString::new(url_owned).map_err(|e| e.to_string())?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ok = unsafe { spotapple_open_url_background(c.as_ptr(), true, &mut err_ptr) };
+        let err_msg = take_cstr(err_ptr);
+        if ok {
+            Ok(())
+        } else {
+            Err(err_msg.unwrap_or_else(|| "NSWorkspace background open failed".to_string()))
+        }
+    })
+    .await
+    .map_err(|e| format!("NSWorkspace worker join error: {e}"))?;
+
+    if ws_res.is_ok() {
+        return Ok(());
+    }
+
     let url_esc = escape_applescript_str(music_url);
     let script = format!(
         r#"tell application "Music"
-    if (count of browser windows) is 0 then reopen
     open location "{url_esc}"
 end tell"#
     );

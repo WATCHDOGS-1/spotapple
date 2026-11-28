@@ -314,9 +314,9 @@ impl SyncEngine {
         let temp_pids_path = self.config.temp_pids_path.clone();
 
         tokio::spawn(async move {
-            let (client, country) = {
+            let (client, amp_token, country) = {
                 let guard = catalog.lock().await;
-                (guard.client(), guard.country().to_string())
+                (guard.client(), guard.amp_token(), guard.country().to_string())
             };
 
             let mut handles = Vec::with_capacity(pending.len());
@@ -326,6 +326,7 @@ impl SyncEngine {
                 }
                 let catalog_item = Arc::clone(&catalog);
                 let client_item = client.clone();
+                let amp_item = amp_token.clone();
                 let country_item = country.clone();
                 let sem_item = Arc::clone(&sem);
                 let pgen_item = Arc::clone(&pgen_ref);
@@ -353,6 +354,7 @@ impl SyncEngine {
                     }
                     if let Ok(Some(found)) = catalog::resolve_remote(
                         &client_item,
+                        &amp_item,
                         &country_item,
                         &item.title,
                         &item.artist,
@@ -771,12 +773,13 @@ async fn sync_new_track(
         let lookup_start = Instant::now();
         stage_gen.fetch_add(1, Ordering::AcqRel);
         live_resolving.store(true, Ordering::Release);
-        let (client, country) = {
+        let (client, amp_token, country) = {
             let guard = catalog.lock().await;
-            (guard.client(), guard.country().to_string())
+            (guard.client(), guard.amp_token(), guard.country().to_string())
         };
         let resolved = catalog::resolve_remote(
             &client,
+            &amp_token,
             &country,
             &ev.title,
             &ev.artist,
@@ -805,16 +808,33 @@ async fn sync_new_track(
                 });
                 m
             }
-            Ok(None) => {
+            Ok(None) | Err(_) => {
+                if let Err(ref e) = resolved {
+                    log::error(&format!("[ERR] Catalog lookup failed: {e}"));
+                } else {
+                    log::info(&format!(
+                        "[MISS] No remote Apple Music match for '{}' — '{}'; trying background Music.app search",
+                        ev.title, ev.artist
+                    ));
+                }
+                if ax::is_process_trusted() && !applescript::is_music_frontmost() {
+                    stage_gen.fetch_add(1, Ordering::AcqRel);
+                    let _ui_guard = music_ui_lock.lock().await;
+                    if try_in_app_background_search(
+                        &ev,
+                        &ev.title,
+                        &ev.artist,
+                        None,
+                        &active_gen,
+                        my_gen,
+                        event_received_at,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
                 menubar::set_status(&format!("Not found on Apple Music: {}", ev.title), true);
-                log::info(&format!(
-                    "[MISS] No Apple Music match found for '{}' — '{}'",
-                    ev.title, ev.artist
-                ));
-                return;
-            }
-            Err(e) => {
-                log::error(&format!("[ERR] Catalog lookup failed: {e}"));
                 return;
             }
         }
@@ -948,6 +968,20 @@ async fn sync_new_track(
             return;
         }
         Ok(Err(ax::AxPlayError::Other(e))) => {
+            if !applescript::is_music_frontmost()
+                && try_in_app_background_search(
+                    &ev,
+                    &cat_match.track_name,
+                    &cat_match.artist_name,
+                    Some(cat_match.track_id),
+                    &active_gen,
+                    my_gen,
+                    event_received_at,
+                )
+                .await
+            {
+                return;
+            }
             menubar::set_status(&format!("Play failed: {}", cat_match.track_name), true);
             log::error(&format!("[ERR] Music.app AX play trigger failed: {e}"));
             return;
@@ -967,6 +1001,53 @@ async fn sync_new_track(
         cat_match.score * 100.0,
         total_ms
     ));
+}
+
+async fn try_in_app_background_search(
+    ev: &SpotifyEvent,
+    target_title: &str,
+    target_artist: &str,
+    catalog_id: Option<u64>,
+    active_gen: &Arc<AtomicU64>,
+    my_gen: u64,
+    event_received_at: Instant,
+) -> bool {
+    if active_gen.load(Ordering::Acquire) != my_gen {
+        return false;
+    }
+    let primary_artist = split_artists(target_artist)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let query = if primary_artist.is_empty() {
+        normalize_title(target_title)
+    } else {
+        format!("{} {primary_artist}", normalize_title(target_title))
+    };
+    let t_title = target_title.to_string();
+    let t_artist = target_artist.to_string();
+    let gen_ref = Arc::clone(active_gen);
+    let ax_search_res = tokio::task::spawn_blocking(move || {
+        ax::search_catalog_lockup_play_blocking(
+            &query,
+            &t_title,
+            &t_artist,
+            catalog_id,
+            &gen_ref,
+            my_gen,
+        )
+    })
+    .await;
+    if matches!(ax_search_res, Ok(Ok(_))) {
+        finish_playback_state(ev, target_title, target_artist).await;
+        let total_ms = event_received_at.elapsed().as_millis();
+        log::info(&format!(
+            "[SYNC] {} — {} (in-app background search, {}ms)",
+            target_title, target_artist, total_ms
+        ));
+        return true;
+    }
+    false
 }
 
 fn titles_loosely_match(a: &str, b: &str) -> bool {

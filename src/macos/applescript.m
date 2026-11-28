@@ -1,7 +1,10 @@
 #import <Cocoa/Cocoa.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <dispatch/dispatch.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 static dispatch_queue_t g_osa_queue = nil;
 static NSAppleScript *g_script_pause = nil;
@@ -143,6 +146,140 @@ void spotapple_ensure_music_unhidden(void) {
             }
         }
     });
+}
+
+static void reactivate_app(NSRunningApplication *app) {
+    if (!app || app.terminated) return;
+    if (@available(macOS 14.0, *)) {
+        [app activateWithOptions:0];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+    }
+}
+
+@interface SpotAppleFocusGuardToken : NSObject
+@property (nonatomic, strong) NSRunningApplication *prevApp;
+@property (nonatomic, strong) id observer;
+@end
+
+@implementation SpotAppleFocusGuardToken
+@end
+
+void *spotapple_focus_guard_begin(void) {
+    @autoreleasepool {
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        NSRunningApplication *prev = ws.frontmostApplication;
+        if (!prev || [prev.bundleIdentifier isEqualToString:@"com.apple.Music"]) {
+            return NULL;
+        }
+        SpotAppleFocusGuardToken *tok = [[SpotAppleFocusGuardToken alloc] init];
+        tok.prevApp = prev;
+        __weak NSRunningApplication *weakPrev = prev;
+        tok.observer = [[ws notificationCenter]
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        NSRunningApplication *activated = note.userInfo[NSWorkspaceApplicationKey];
+                        if ([activated.bundleIdentifier isEqualToString:@"com.apple.Music"]) {
+                            reactivate_app(weakPrev);
+                        }
+                    }];
+        return (void *)CFBridgingRetain(tok);
+    }
+}
+
+void spotapple_focus_guard_end(void *raw_token) {
+    if (!raw_token) return;
+    @autoreleasepool {
+        SpotAppleFocusGuardToken *tok = CFBridgingRelease(raw_token);
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        if (tok.observer) {
+            [[ws notificationCenter] removeObserver:tok.observer];
+            tok.observer = nil;
+        }
+        NSRunningApplication *front = ws.frontmostApplication;
+        if (front && [front.bundleIdentifier isEqualToString:@"com.apple.Music"] && tok.prevApp) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                reactivate_app(tok.prevApp);
+            });
+        }
+    }
+}
+
+bool spotapple_open_url_background(const char *url_utf8, bool restore_focus, char **err_out) {
+    if (!url_utf8) return false;
+    @autoreleasepool {
+        NSString *urlStr = [NSString stringWithUTF8String:url_utf8];
+        NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+        if (!url) {
+            if (err_out) *err_out = strdup("Invalid URL");
+            return false;
+        }
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        NSURL *appURL = [ws URLForApplicationWithBundleIdentifier:@"com.apple.Music"];
+        if (!appURL) {
+            if (err_out) *err_out = strdup("Music.app bundle not found");
+            return false;
+        }
+
+        void *guard = restore_focus ? spotapple_focus_guard_begin() : NULL;
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = NO;
+        cfg.hides = NO;
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block bool ok = false;
+        __block char *err_str = NULL;
+
+        [ws openURLs:@[url]
+            withApplicationAtURL:appURL
+                   configuration:cfg
+               completionHandler:^(NSRunningApplication *app, NSError *error) {
+                   (void)app;
+                   if (error) {
+                       err_str = strdup([[error localizedDescription] UTF8String]);
+                   } else {
+                       ok = true;
+                   }
+                   dispatch_semaphore_signal(sem);
+               }];
+
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)));
+        if (guard) {
+            spotapple_focus_guard_end(guard);
+        }
+        if (err_out) *err_out = err_str;
+        else if (err_str) free(err_str);
+        return ok;
+    }
+}
+
+bool spotapple_post_return_to_pid(int32_t pid) {
+    if (pid <= 0) return false;
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    if (!src) return false;
+    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)36, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)36, false);
+    if (!down || !up) {
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+        CFRelease(src);
+        return false;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CGEventSetTimestamp(down, now);
+    CGEventSetTimestamp(up, now + 10000000ULL);
+    CGEventPostToPid((pid_t)pid, down);
+    usleep(12000);
+    CGEventPostToPid((pid_t)pid, up);
+    CFRelease(down);
+    CFRelease(up);
+    CFRelease(src);
+    return true;
 }
 
 void spotapple_free_cstr(char *p) {
