@@ -18,7 +18,7 @@ pub struct Config {
 impl Config {
     pub fn from_args_and_env() -> Result<Self, String> {
         let mut country: Option<String> = None;
-        let mut drift_tolerance_secs: f64 = 1.6;
+        let mut drift_tolerance_secs: f64 = 4.5;
         let mut verbose = false;
         let mut keep_staged = env::var("SPOTAPPLE_KEEP_STAGED")
             .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
@@ -53,7 +53,7 @@ impl Config {
                          USAGE:\n  spotapple [OPTIONS]\n\n\
                          OPTIONS:\n  \
                            -c, --country <CODE>    Apple Music 2-letter storefront (auto-detected)\n  \
-                           -d, --drift <SECS>      Seek/drift resync threshold in seconds (default: 1.6)\n  \
+                           -d, --drift <SECS>      Large-seek resync threshold in seconds (default: 4.5)\n  \
                            --keep-staged           Keep zzzSpotAppleCache across restarts (zero-AX repeat plays)\n  \
                            -v, --verbose           Verbose logging\n  \
                            -h, --help              Show this help"

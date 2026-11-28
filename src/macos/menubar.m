@@ -123,6 +123,12 @@ bool spotapple_is_adhoc_signed(void) {
     [openAm setTarget:self];
     [menu addItem:openAm];
 
+    NSMenuItem *arrangeItem = [[NSMenuItem alloc] initWithTitle:@"Arrange Spotify + Mini Player"
+                                                         action:@selector(onArrangeWindows:)
+                                                  keyEquivalent:@""];
+    [arrangeItem setTarget:self];
+    [menu addItem:arrangeItem];
+
     NSMenuItem *refreshLib = [[NSMenuItem alloc] initWithTitle:@"Refresh Apple Music Library"
                                                         action:@selector(onRefreshLibrary:)
                                                  keyEquivalent:@""];
@@ -165,6 +171,10 @@ bool spotapple_is_adhoc_signed(void) {
 
 - (void)onOpenMusic:(id)sender {
     if (g_action_cb) g_action_cb(3);
+}
+
+- (void)onArrangeWindows:(id)sender {
+    if (g_action_cb) g_action_cb(8);
 }
 
 - (void)onRefreshLibrary:(id)sender {

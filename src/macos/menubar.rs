@@ -7,6 +7,7 @@ pub enum UiCommand {
     ToggleSync,
     ShowSpotify,
     OpenMusic,
+    ArrangeWindows,
     GrantAccessibility,
     AccessibilityGranted,
     RefreshLibrary,
@@ -35,6 +36,7 @@ extern "C" fn on_menu_action(action: i32) {
         5 => UiCommand::GrantAccessibility,
         6 => UiCommand::AccessibilityGranted,
         7 => UiCommand::RefreshLibrary,
+        8 => UiCommand::ArrangeWindows,
         _ => return,
     };
     if let Some(tx) = CMD_TX.get() {

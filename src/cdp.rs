@@ -214,7 +214,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
     } catch (_) {}
   }
 
-  function schedulePrefetch(delayMs = 100) {
+  function schedulePrefetch(delayMs = 50) {
     if (prefetchTimer) clearTimeout(prefetchTimer);
     prefetchTimer = setTimeout(() => {
       prefetchTimer = null;
@@ -405,23 +405,21 @@ const INJECTED_OBSERVER_JS: &str = r#"
       lastTrackKey = trackKey;
       lastNormTitle = normTitle;
       lastSeekEmittedMs = -1;
+      pendingScrubSeek = false;
+      lastClickFracPosMs = -1;
+      posAtPointerDownMs = -1;
     } else if (lastPlaying !== null && isPlaying !== lastPlaying) {
       kind = isPlaying ? "play" : "pause";
-    } else if (
-      (reason === "slider_seek" || (reason === "seeked" && pendingScrubSeek)) &&
-      recentUserSeek
-    ) {
+    } else if (reason === "slider_seek" && recentUserSeek) {
       const nearEndTransition = durationMs > 8000 && positionMs > durationMs - 2500;
-      const unchangedFromPointerDown =
-        reason === "slider_seek" &&
-        posAtPointerDownMs > 0 &&
-        Math.abs(positionMs - posAtPointerDownMs) < 1000;
+      const smallJumpFromPointerDown =
+        posAtPointerDownMs >= 0 && Math.abs(positionMs - posAtPointerDownMs) < 4000;
       const duplicateTarget =
         lastSeekEmittedMs >= 0 &&
         nowMs - lastSeekEmittedAt < 1500 &&
-        Math.abs(positionMs - lastSeekEmittedMs) < 1800;
-      if (nearEndTransition || unchangedFromPointerDown || duplicateTarget) {
-        if (reason === "slider_seek") pendingScrubSeek = false;
+        Math.abs(positionMs - lastSeekEmittedMs) < 2500;
+      if (nearEndTransition || smallJumpFromPointerDown || duplicateTarget) {
+        pendingScrubSeek = false;
         return;
       }
       kind = "seek";
@@ -462,7 +460,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
     } catch (_) {}
 
     if (kind === "track_change") {
-      schedulePrefetch(100);
+      schedulePrefetch(50);
     }
 
     if (isPlaying && !heartbeatTimer) {
@@ -594,7 +592,6 @@ const INJECTED_OBSERVER_JS: &str = r#"
         msProto.setPositionState = function (state) {
           try {
             if (state && Number.isFinite(state.duration) && state.duration > 0) {
-              const prevPosMs = msPosState?.positionMs ?? -1;
               const newPosMs = Number.isFinite(state.position) ? Math.round(state.position * 1000) : 0;
               msPosState = {
                 durationMs: Math.round(state.duration * 1000),
@@ -602,14 +599,6 @@ const INJECTED_OBSERVER_JS: &str = r#"
                 playbackRate: Number.isFinite(state.playbackRate) ? state.playbackRate : 1,
                 updatedAtMs: Date.now()
               };
-              if (
-                prevPosMs >= 0 &&
-                Date.now() - lastUserInteractAt < 1800 &&
-                Math.abs(newPosMs - prevPosMs) > 1500
-              ) {
-                pendingScrubSeek = true;
-                scheduleRead("seeked");
-              }
             } else {
               msPosState = null;
             }
@@ -627,7 +616,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
 
     if (location.href !== lastHref) {
       lastHref = location.href;
-      schedulePrefetch(100);
+      schedulePrefetch(50);
     }
 
     const titleEl = document.querySelector("title");
@@ -640,9 +629,9 @@ const INJECTED_OBSERVER_JS: &str = r#"
     if (mainNode && mainNode !== observedMain) {
       if (mainObserver) mainObserver.disconnect();
       observedMain = mainNode;
-      mainObserver = new MutationObserver(() => schedulePrefetch(120));
+      mainObserver = new MutationObserver(() => schedulePrefetch(60));
       mainObserver.observe(mainNode, { childList: true, subtree: true });
-      schedulePrefetch(120);
+      schedulePrefetch(60);
     }
 
     const target =
@@ -690,6 +679,7 @@ const INJECTED_OBSERVER_JS: &str = r#"
 
 #[derive(Debug, Deserialize)]
 struct CdpTarget {
+    id: String,
     #[serde(rename = "type")]
     kind: String,
     url: String,
@@ -703,8 +693,17 @@ struct CdpVersion {
     ws_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 pub enum BrowserCommand {
     BringToFront,
+    SetBounds(WindowBounds),
     Shutdown,
 }
 
@@ -712,6 +711,7 @@ pub struct BrowserHandle {
     pub port: u16,
     pub browser_bin: PathBuf,
     pub profile_dir: PathBuf,
+    pub initial_bounds: Option<WindowBounds>,
     pub child: Option<Child>,
 }
 
@@ -732,6 +732,95 @@ impl BrowserHandle {
         }
     }
 
+    async fn apply_window_bounds(
+        &self,
+        http: &reqwest::Client,
+        target_id: Option<&str>,
+        bounds: WindowBounds,
+    ) {
+        let owned_target_id = if let Some(tid) = target_id {
+            tid.to_string()
+        } else {
+            let targets = fetch_targets(http, self.port).await.unwrap_or_default();
+            let Some(tid) = pick_spotify_target(&targets).map(|t| t.id.clone()) else {
+                return;
+            };
+            tid
+        };
+
+        let Ok(resp) = http
+            .get(format!("http://127.0.0.1:{}/json/version", self.port))
+            .send()
+            .await
+        else {
+            return;
+        };
+        let Ok(ver) = resp.json::<CdpVersion>().await else {
+            return;
+        };
+        let Some(ws_url) = ver.ws_url else {
+            return;
+        };
+        let Ok((mut ws, _)) = connect_async(&ws_url).await else {
+            return;
+        };
+
+        let get_win = json!({
+            "id": 1,
+            "method": "Browser.getWindowForTarget",
+            "params": {"targetId": owned_target_id}
+        });
+        if ws.send(Message::Text(get_win.to_string().into())).await.is_err() {
+            return;
+        }
+
+        let mut window_id: Option<i64> = None;
+        for _ in 0..8 {
+            let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+            else {
+                break;
+            };
+            if let Message::Text(txt) = msg {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(1) {
+                        window_id = val.pointer("/result/windowId").and_then(|v| v.as_i64());
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(wid) = window_id {
+            // Ensure window exits maximized/fullscreen state before setting explicit resizable bounds.
+            let normalize = json!({
+                "id": 2,
+                "method": "Browser.setWindowBounds",
+                "params": {
+                    "windowId": wid,
+                    "bounds": {"windowState": "normal"}
+                }
+            });
+            let set_rect = json!({
+                "id": 3,
+                "method": "Browser.setWindowBounds",
+                "params": {
+                    "windowId": wid,
+                    "bounds": {
+                        "left": bounds.x,
+                        "top": bounds.y,
+                        "width": bounds.width,
+                        "height": bounds.height
+                    }
+                }
+            });
+            let _ = ws.send(Message::Text(normalize.to_string().into())).await;
+            let _ = ws.send(Message::Text(set_rect.to_string().into())).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let _ = ws.close(None).await;
+    }
+
     pub async fn bring_to_front_or_reopen(&self, http: &reqwest::Client) {
         let targets = fetch_targets(http, self.port).await.unwrap_or_default();
         if let Some(target) = pick_spotify_target(&targets) {
@@ -747,9 +836,14 @@ impl BrowserHandle {
             }
             self.activate_browser_window();
         } else {
-            let _ = Command::new(&self.browser_bin)
-                .arg("--app=https://open.spotify.com")
-                .arg(format!("--user-data-dir={}", self.profile_dir.display()))
+            let mut cmd = Command::new(&self.browser_bin);
+            cmd.arg("--app=https://open.spotify.com")
+                .arg(format!("--user-data-dir={}", self.profile_dir.display()));
+            if let Some(b) = self.initial_bounds {
+                cmd.arg(format!("--window-position={},{}", b.x, b.y))
+                    .arg(format!("--window-size={},{}", b.width, b.height));
+            }
+            let _ = cmd
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
@@ -857,6 +951,7 @@ fn pick_spotify_target(targets: &[CdpTarget]) -> Option<&CdpTarget> {
 pub async fn launch_isolated_spotify_app(
     profile_dir: PathBuf,
     headless_probe: bool,
+    initial_bounds: Option<WindowBounds>,
 ) -> Result<BrowserHandle, String> {
     let browser_bin = find_chromium_binary()?;
     let _ = fs::create_dir_all(&profile_dir);
@@ -879,8 +974,12 @@ pub async fn launch_isolated_spotify_app(
                         port: existing_port,
                         browser_bin,
                         profile_dir,
+                        initial_bounds,
                         child: None,
                     };
+                    if let Some(b) = initial_bounds {
+                        handle.apply_window_bounds(&http, None, b).await;
+                    }
                     handle.bring_to_front_or_reopen(&http).await;
                     return Ok(handle);
                 }
@@ -901,10 +1000,14 @@ pub async fn launch_isolated_spotify_app(
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-timer-throttling")
-        .arg("--disable-renderer-backgrounding")
-        .arg("--window-size=1180,820")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .arg("--disable-renderer-backgrounding");
+    if let Some(b) = initial_bounds.filter(|_| !headless_probe) {
+        cmd.arg(format!("--window-position={},{}", b.x, b.y))
+            .arg(format!("--window-size={},{}", b.width, b.height));
+    } else {
+        cmd.arg("--window-size=1180,820");
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
     let child = cmd
         .spawn()
@@ -916,6 +1019,7 @@ pub async fn launch_isolated_spotify_app(
                 port,
                 browser_bin,
                 profile_dir,
+                initial_bounds,
                 child: Some(child),
             });
         }
@@ -951,6 +1055,11 @@ pub async fn run_cdp_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 BrowserCommand::BringToFront => handle.bring_to_front_or_reopen(&http).await,
+                BrowserCommand::SetBounds(bounds) => {
+                    handle.initial_bounds = Some(bounds);
+                    handle.apply_window_bounds(&http, None, bounds).await;
+                    handle.bring_to_front_or_reopen(&http).await;
+                }
                 BrowserCommand::Shutdown => {
                     handle.shutdown(&http).await;
                     return;
@@ -985,6 +1094,11 @@ pub async fn run_cdp_loop(
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
                         BrowserCommand::BringToFront => handle.bring_to_front_or_reopen(&http).await,
+                        BrowserCommand::SetBounds(bounds) => {
+                            handle.initial_bounds = Some(bounds);
+                            handle.bring_to_front_or_reopen(&http).await;
+                            handle.apply_window_bounds(&http, None, bounds).await;
+                        }
                         BrowserCommand::Shutdown => {
                             handle.shutdown(&http).await;
                             return;
@@ -995,6 +1109,7 @@ pub async fn run_cdp_loop(
             }
         };
 
+        let target_id = target.id.clone();
         let Some(ref ws_url) = target.ws_url else {
             tokio::time::sleep(Duration::from_millis(400)).await;
             continue;
@@ -1047,6 +1162,11 @@ pub async fn run_cdp_loop(
 
         if first_attach {
             first_attach = false;
+            if let Some(bounds) = handle.initial_bounds {
+                handle
+                    .apply_window_bounds(&http, Some(&target_id), bounds)
+                    .await;
+            }
             handle.activate_browser_window();
             log::info("[INIT] Chrome CDP attached to Spotify Web player");
         }
@@ -1108,6 +1228,16 @@ pub async fn run_cdp_loop(
                             let _ = write.send(Message::Text(bring.to_string().into())).await;
                             handle.activate_browser_window();
                         }
+                        Some(BrowserCommand::SetBounds(bounds)) => {
+                            handle.initial_bounds = Some(bounds);
+                            handle
+                                .apply_window_bounds(&http, Some(&target_id), bounds)
+                                .await;
+                            let bring = json!({"id": next_id, "method": "Page.bringToFront"});
+                            next_id += 1;
+                            let _ = write.send(Message::Text(bring.to_string().into())).await;
+                            handle.activate_browser_window();
+                        }
                         Some(BrowserCommand::Shutdown) | None => {
                             let _ = write.close().await;
                             handle.shutdown(&http).await;
@@ -1137,11 +1267,12 @@ mod tests {
     }
 
     #[test]
-    fn observer_has_no_adblock_or_fetch_hook_and_uses_mediasession() {
+    fn observer_has_no_adblock_or_fetch_hook_and_suppresses_mediasession_seeks() {
         let js = render_observer_js(false);
         assert!(!js.contains("adblock"));
         assert!(!js.contains("window.fetch"));
         assert!(js.contains("setPositionState"));
         assert!(js.contains("navigator.mediaSession"));
+        assert!(!js.contains("scheduleRead(\"seeked\")"));
     }
 }

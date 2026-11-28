@@ -87,10 +87,21 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
 
     let profile_dir = cfg.profile_dir.clone();
     let headless_probe = cfg.headless_probe;
+    let initial_layout = (!headless_probe).then(applescript::compute_side_by_side_layout);
+    let initial_spotify_bounds = initial_layout.map(|l| cdp::WindowBounds {
+        x: l.spotify_x,
+        y: l.spotify_y,
+        width: l.spotify_w,
+        height: l.spotify_h,
+    });
     let (browser_res, lib_res) = tokio::join!(
-        cdp::launch_isolated_spotify_app(profile_dir, headless_probe),
+        cdp::launch_isolated_spotify_app(profile_dir, headless_probe, initial_spotify_bounds),
         LibraryIndex::load_from_music_app()
     );
+
+    if let Some(layout) = initial_layout {
+        let _ = applescript::arrange_music_windows(layout, true, true).await;
+    }
 
     let library = match lib_res {
         Ok(idx) => {
@@ -173,6 +184,16 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
                     }
                     UiCommand::OpenMusic => {
                         applescript::open_music_app().await;
+                    }
+                    UiCommand::ArrangeWindows => {
+                        let layout = applescript::compute_side_by_side_layout();
+                        let _ = applescript::arrange_music_windows(layout, true, true).await;
+                        let _ = browser_tx.send(BrowserCommand::SetBounds(cdp::WindowBounds {
+                            x: layout.spotify_x,
+                            y: layout.spotify_y,
+                            width: layout.spotify_w,
+                            height: layout.spotify_h,
+                        }));
                     }
                     UiCommand::GrantAccessibility => {
                         if !ax::is_process_trusted() {

@@ -153,6 +153,8 @@ pub struct SyncEngine {
     last_seek_at: Instant,
     last_seek_target_secs: Option<f64>,
     last_track_start_at: Instant,
+    last_playback_started_at: Arc<Mutex<Option<Instant>>>,
+    music_active: Arc<AtomicBool>,
     inflight: Option<JoinHandle<()>>,
 }
 
@@ -170,7 +172,7 @@ impl SyncEngine {
             prefetch_gen: Arc::new(AtomicU64::new(0)),
             stage_gen: Arc::new(AtomicU64::new(0)),
             live_resolving: Arc::new(AtomicBool::new(false)),
-            prefetch_sem: Arc::new(Semaphore::new(2)),
+            prefetch_sem: Arc::new(Semaphore::new(4)),
             prefetched_keys: HashSet::new(),
             enabled: true,
             prompted_ax: false,
@@ -179,6 +181,8 @@ impl SyncEngine {
             last_seek_at: now - Duration::from_secs(10),
             last_seek_target_secs: None,
             last_track_start_at: now - Duration::from_secs(10),
+            last_playback_started_at: Arc::new(Mutex::new(None)),
+            music_active: Arc::new(AtomicBool::new(false)),
             inflight: None,
         }
     }
@@ -488,6 +492,9 @@ impl SyncEngine {
                 h.abort();
             }
             let my_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            // Preempt background pre-staging immediately on track switch so music_ui_lock frees fast.
+            self.stage_gen.fetch_add(1, Ordering::AcqRel);
+            *self.last_playback_started_at.lock().await = None;
 
             let need_ax_prompt = if !self.config.headless_probe
                 && !self.prompted_ax
@@ -512,6 +519,8 @@ impl SyncEngine {
             let active_gen = Arc::clone(&self.active_gen);
             let stage_gen = Arc::clone(&self.stage_gen);
             let live_resolving = Arc::clone(&self.live_resolving);
+            let last_playback_started_at = Arc::clone(&self.last_playback_started_at);
+            let music_active = Arc::clone(&self.music_active);
             let temp_pids_path = self.config.temp_pids_path.clone();
 
             let label = if ev.artist.is_empty() {
@@ -523,7 +532,7 @@ impl SyncEngine {
 
             self.inflight = Some(tokio::spawn(async move {
                 if had_inflight {
-                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 if active_gen.load(Ordering::Acquire) != my_gen {
                     return;
@@ -540,6 +549,8 @@ impl SyncEngine {
                     active_gen,
                     stage_gen,
                     live_resolving,
+                    last_playback_started_at,
+                    music_active,
                     my_gen,
                 )
                 .await;
@@ -577,13 +588,19 @@ impl SyncEngine {
             return;
         }
 
-        let past_start_grace = now.duration_since(self.last_track_start_at) >= Duration::from_secs(2);
+        let started_grace_ok = {
+            let guard = self.last_playback_started_at.lock().await;
+            guard.map_or(false, |t| now.duration_since(t) >= Duration::from_secs(6))
+        };
+        let past_start_grace =
+            now.duration_since(self.last_track_start_at) >= Duration::from_secs(6)
+                && started_grace_ok;
         let cooldown_ok = now.duration_since(self.last_seek_at) >= Duration::from_millis(1200);
 
         if ev.kind == EventKind::Seek && past_start_grace && cooldown_ok {
             let target_secs = ev.position_ms as f64 / 1000.0;
             if let Some(prev_target) = self.last_seek_target_secs {
-                if (prev_target - target_secs).abs() < 1.8
+                if (prev_target - target_secs).abs() < 2.5
                     && now.duration_since(self.last_seek_at) < Duration::from_secs(3)
                 {
                     return;
@@ -658,13 +675,21 @@ async fn stage_one_track(
             );
             return true;
         }
-        let wait_ms = if step < 6 { 25 } else { 55 };
+        let wait_ms = if step < 8 { 15 } else { 40 };
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
     false
 }
 
-async fn finish_playback_state(ev: &SpotifyEvent, label_title: &str, label_artist: &str) {
+async fn finish_playback_state(
+    ev: &SpotifyEvent,
+    label_title: &str,
+    label_artist: &str,
+    last_playback_started_at: &Arc<Mutex<Option<Instant>>>,
+    music_active: &Arc<AtomicBool>,
+) {
+    music_active.store(true, Ordering::Release);
+    *last_playback_started_at.lock().await = Some(Instant::now());
     if !ev.is_playing {
         let _ = applescript::pause().await;
         menubar::set_status(&format!("Paused: {label_title} — {label_artist}"), true);
@@ -686,21 +711,26 @@ async fn sync_new_track(
     active_gen: Arc<AtomicU64>,
     stage_gen: Arc<AtomicU64>,
     live_resolving: Arc<AtomicBool>,
+    last_playback_started_at: Arc<Mutex<Option<Instant>>>,
+    music_active: Arc<AtomicBool>,
     my_gen: u64,
 ) {
-    let mut music_already_active = false;
-    if let Ok(status) = applescript::get_status().await {
-        music_already_active = status.state != applescript::PlayerState::Stopped;
-        if is_initial_sync
-            && status.state == applescript::PlayerState::Playing
-            && titles_loosely_match(&status.track_name, &ev.title)
-        {
-            menubar::set_status(&format!("Playing: {} — {}", ev.title, ev.artist), true);
-            log::verbose(&format!(
-                "[SYNC] Already playing '{}' in Music.app (skipping restart)",
-                status.track_name
-            ));
-            return;
+    let mut music_already_active = music_active.load(Ordering::Acquire);
+    if is_initial_sync {
+        if let Ok(status) = applescript::get_status().await {
+            music_already_active = status.state != applescript::PlayerState::Stopped;
+            music_active.store(music_already_active, Ordering::Release);
+            if status.state == applescript::PlayerState::Playing
+                && titles_loosely_match(&status.track_name, &ev.title)
+            {
+                *last_playback_started_at.lock().await = Some(Instant::now());
+                menubar::set_status(&format!("Playing: {} — {}", ev.title, ev.artist), true);
+                log::verbose(&format!(
+                    "[SYNC] Already playing '{}' in Music.app (skipping restart)",
+                    status.track_name
+                ));
+                return;
+            }
         }
     }
 
@@ -718,7 +748,14 @@ async fn sync_new_track(
     if let Some((lib_track, score)) = lib_hit {
         match applescript::play_library_track(&lib_track.persistent_id).await {
             Ok(()) => {
-                finish_playback_state(&ev, &lib_track.name, &lib_track.artist).await;
+                finish_playback_state(
+                    &ev,
+                    &lib_track.name,
+                    &lib_track.artist,
+                    &last_playback_started_at,
+                    &music_active,
+                )
+                .await;
                 let total_ms = event_received_at.elapsed().as_millis();
                 log::info(&format!(
                     "[SYNC] {} — {} (library match {:.0}%, {}ms)",
@@ -748,7 +785,14 @@ async fn sync_new_track(
     };
     if let Some(pid) = early_staged_pid {
         if applescript::play_temp_playlist_track(&pid).await.is_ok() {
-            finish_playback_state(&ev, &ev.title, &ev.artist).await;
+            finish_playback_state(
+                &ev,
+                &ev.title,
+                &ev.artist,
+                &last_playback_started_at,
+                &music_active,
+            )
+            .await;
             let total_ms = event_received_at.elapsed().as_millis();
             log::info(&format!(
                 "[SYNC] {} — {} (zzzSpotAppleCache instant hit, {}ms)",
@@ -826,6 +870,8 @@ async fn sync_new_track(
                         &ev.artist,
                         None,
                         &active_gen,
+                        &last_playback_started_at,
+                        &music_active,
                         my_gen,
                         event_received_at,
                     )
@@ -855,7 +901,14 @@ async fn sync_new_track(
     };
     if let Some(pid) = cached_pid {
         if applescript::play_temp_playlist_track(&pid).await.is_ok() {
-            finish_playback_state(&ev, &cat_match.track_name, &cat_match.artist_name).await;
+            finish_playback_state(
+                &ev,
+                &cat_match.track_name,
+                &cat_match.artist_name,
+                &last_playback_started_at,
+                &music_active,
+            )
+            .await;
             let total_ms = event_received_at.elapsed().as_millis();
             log::info(&format!(
                 "[SYNC] {} — {} (zzzSpotAppleCache hit, {}ms)",
@@ -933,7 +986,7 @@ async fn sync_new_track(
                         log::error(&format!("[WARN] zzzSpotAppleCache play poll failed: {e}"));
                     }
                 }
-                let wait_ms = if step < 6 { 25 } else { 55 };
+                let wait_ms = if step < 8 { 15 } else { 40 };
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
             if let Some(pid) = started_pid {
@@ -975,6 +1028,8 @@ async fn sync_new_track(
                     &cat_match.artist_name,
                     Some(cat_match.track_id),
                     &active_gen,
+                    &last_playback_started_at,
+                    &music_active,
                     my_gen,
                     event_received_at,
                 )
@@ -992,7 +1047,14 @@ async fn sync_new_track(
         }
     }
 
-    finish_playback_state(&ev, &cat_match.track_name, &cat_match.artist_name).await;
+    finish_playback_state(
+        &ev,
+        &cat_match.track_name,
+        &cat_match.artist_name,
+        &last_playback_started_at,
+        &music_active,
+    )
+    .await;
     let total_ms = event_received_at.elapsed().as_millis();
     log::info(&format!(
         "[SYNC] {} — {} (catalog {:.0}%, {}ms)",
@@ -1003,12 +1065,15 @@ async fn sync_new_track(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_in_app_background_search(
     ev: &SpotifyEvent,
     target_title: &str,
     target_artist: &str,
     catalog_id: Option<u64>,
     active_gen: &Arc<AtomicU64>,
+    last_playback_started_at: &Arc<Mutex<Option<Instant>>>,
+    music_active: &Arc<AtomicBool>,
     my_gen: u64,
     event_received_at: Instant,
 ) -> bool {
@@ -1039,7 +1104,14 @@ async fn try_in_app_background_search(
     })
     .await;
     if matches!(ax_search_res, Ok(Ok(_))) {
-        finish_playback_state(ev, target_title, target_artist).await;
+        finish_playback_state(
+            ev,
+            target_title,
+            target_artist,
+            last_playback_started_at,
+            music_active,
+        )
+        .await;
         let total_ms = event_received_at.elapsed().as_millis();
         log::info(&format!(
             "[SYNC] {} — {} (in-app background search, {}ms)",

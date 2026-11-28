@@ -1,3 +1,4 @@
+#import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <dispatch/dispatch.h>
@@ -281,6 +282,267 @@ bool spotapple_post_return_to_pid(int32_t pid) {
     CFRelease(src);
     return true;
 }
+
+typedef struct {
+    int32_t spotify_x;
+    int32_t spotify_y;
+    int32_t spotify_w;
+    int32_t spotify_h;
+    int32_t mini_x;
+    int32_t mini_y;
+    int32_t mini_w;
+    int32_t mini_h;
+} SpotAppleLayout;
+
+void spotapple_compute_side_by_side_layout(SpotAppleLayout *out) {
+    if (!out) return;
+    @autoreleasepool {
+        __block CGRect visible = CGRectZero;
+        __block CGFloat primaryHeight = 0.0;
+
+        void (^readScreenBlock)(void) = ^{
+            NSArray<NSScreen *> *screens = [NSScreen screens];
+            NSScreen *primary = [screens firstObject];
+            NSScreen *target = [NSScreen mainScreen] ?: primary;
+            if (primary && target) {
+                primaryHeight = primary.frame.size.height;
+                visible = target.visibleFrame;
+            }
+        };
+
+        if ([NSThread isMainThread]) {
+            readScreenBlock();
+        } else if (NSApp != nil && [NSApp isRunning]) {
+            dispatch_sync(dispatch_get_main_queue(), readScreenBlock);
+        }
+
+        double vx = 0.0;
+        double vy = 32.0;
+        double vw = 1440.0;
+        double vh = 860.0;
+
+        if (visible.size.width > 400.0 && visible.size.height > 300.0 && primaryHeight > 0.0) {
+            vx = visible.origin.x;
+            vy = primaryHeight - (visible.origin.y + visible.size.height);
+            vw = visible.size.width;
+            vh = visible.size.height;
+        } else {
+            CGRect disp = CGDisplayBounds(CGMainDisplayID());
+            if (disp.size.width > 400.0 && disp.size.height > 300.0) {
+                vx = disp.origin.x;
+                vy = disp.origin.y + 38.0;
+                vw = disp.size.width;
+                vh = disp.size.height - 46.0;
+            }
+        }
+
+        const int32_t gap = 10;
+        int32_t miniW = (int32_t)llround(fmax(340.0, fmin(440.0, vw * 0.28)));
+        if (miniW > (int32_t)(vw * 0.42)) {
+            miniW = (int32_t)llround(fmax(280.0, vw * 0.34));
+        }
+        int32_t spotifyW = (int32_t)llround(vw) - miniW - gap;
+        if (spotifyW < 540 && (int32_t)llround(vw) > 900) {
+            spotifyW = 540;
+            miniW = (int32_t)llround(vw) - spotifyW - gap;
+        }
+
+        out->spotify_x = (int32_t)llround(vx);
+        out->spotify_y = (int32_t)llround(vy);
+        out->spotify_w = spotifyW;
+        out->spotify_h = (int32_t)llround(vh);
+
+        out->mini_x = out->spotify_x + out->spotify_w + gap;
+        out->mini_y = out->spotify_y;
+        out->mini_w = miniW;
+        out->mini_h = (int32_t)llround(fmax(320.0, fmin(480.0, vh * 0.46)));
+    }
+}
+
+static NSString *copy_ax_string_attr(AXUIElementRef el, CFStringRef attr) {
+    if (!el) return nil;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        return nil;
+    }
+    NSString *out = nil;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        out = [(__bridge NSString *)val copy];
+    }
+    CFRelease(val);
+    return out;
+}
+
+static NSArray *copy_ax_array_attr(AXUIElementRef el, CFStringRef attr) {
+    if (!el) return @[];
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        return @[];
+    }
+    NSArray *out = @[];
+    if (CFGetTypeID(val) == CFArrayGetTypeID()) {
+        out = [(__bridge NSArray *)val copy];
+    }
+    CFRelease(val);
+    return out;
+}
+
+static bool press_music_window_menu_item(AXUIElementRef app, NSString *exactItemTitle) {
+    if (!app || !exactItemTitle) return false;
+    CFTypeRef mbRef = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &mbRef) != kAXErrorSuccess || !mbRef) {
+        return false;
+    }
+    AXUIElementRef mb = (AXUIElementRef)mbRef;
+    bool pressed = false;
+    for (id topObj in copy_ax_array_attr(mb, kAXChildrenAttribute)) {
+        AXUIElementRef top = (__bridge AXUIElementRef)topObj;
+        NSString *topTitle = copy_ax_string_attr(top, kAXTitleAttribute);
+        if (![topTitle isEqualToString:@"Window"]) continue;
+
+        for (id menuObj in copy_ax_array_attr(top, kAXChildrenAttribute)) {
+            AXUIElementRef menu = (__bridge AXUIElementRef)menuObj;
+            for (id itemObj in copy_ax_array_attr(menu, kAXChildrenAttribute)) {
+                AXUIElementRef item = (__bridge AXUIElementRef)itemObj;
+                NSString *title = copy_ax_string_attr(item, kAXTitleAttribute);
+                if ([title isEqualToString:exactItemTitle]) {
+                    pressed = (AXUIElementPerformAction(item, kAXPressAction) == kAXErrorSuccess);
+                    break;
+                }
+            }
+            if (pressed) break;
+        }
+        if (pressed) break;
+    }
+    CFRelease(mbRef);
+    return pressed;
+}
+
+static void find_music_ax_windows(AXUIElementRef app, AXUIElementRef *miniOut, AXUIElementRef *mainOut) {
+    if (miniOut) *miniOut = NULL;
+    if (mainOut) *mainOut = NULL;
+    for (id wObj in copy_ax_array_attr(app, kAXWindowsAttribute)) {
+        AXUIElementRef w = (__bridge AXUIElementRef)wObj;
+        NSString *title = copy_ax_string_attr(w, kAXTitleAttribute) ?: @"";
+        NSString *ident = copy_ax_string_attr(w, kAXIdentifierAttribute) ?: @"";
+        bool isMini = ([title caseInsensitiveCompare:@"Mini Player"] == NSOrderedSame) ||
+                      [ident containsString:@"MiniPlayer"];
+        if (isMini) {
+            if (miniOut && !*miniOut) *miniOut = (AXUIElementRef)CFRetain(w);
+        } else {
+            if (mainOut && !*mainOut) *mainOut = (AXUIElementRef)CFRetain(w);
+        }
+    }
+}
+
+static void set_ax_window_bounds(AXUIElementRef win, double x, double y, double w, double h) {
+    if (!win) return;
+    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanFalse);
+
+    CGPoint pt = CGPointMake(x, y);
+    CGSize sz = CGSizeMake(w, h);
+    AXValueRef posVal = AXValueCreate(kAXValueTypeCGPoint, &pt);
+    AXValueRef sizeVal = AXValueCreate(kAXValueTypeCGSize, &sz);
+
+    if (posVal) {
+        AXUIElementSetAttributeValue(win, kAXPositionAttribute, posVal);
+    }
+    if (sizeVal) {
+        AXUIElementSetAttributeValue(win, kAXSizeAttribute, sizeVal);
+        CFRelease(sizeVal);
+    }
+    if (posVal) {
+        AXUIElementSetAttributeValue(win, kAXPositionAttribute, posVal);
+        CFRelease(posVal);
+    }
+}
+
+bool spotapple_arrange_music_windows(const SpotAppleLayout *layout, bool open_mini_player, bool bring_to_front) {
+    if (!layout || !AXIsProcessTrusted()) return false;
+    @autoreleasepool {
+        int32_t pid = spotapple_music_pid();
+        if (pid <= 0) return false;
+
+        void *guard = bring_to_front ? NULL : spotapple_focus_guard_begin();
+        spotapple_ensure_music_unhidden();
+
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) {
+            if (guard) spotapple_focus_guard_end(guard);
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.45f);
+
+        AXUIElementRef miniWin = NULL;
+        AXUIElementRef mainWin = NULL;
+        find_music_ax_windows(app, &miniWin, &mainWin);
+
+        if (!miniWin && open_mini_player) {
+            if (press_music_window_menu_item(app, @"Mini Player")) {
+                for (int i = 0; i < 25 && !miniWin; i++) {
+                    usleep(20000);
+                    if (mainWin) {
+                        CFRelease(mainWin);
+                        mainWin = NULL;
+                    }
+                    find_music_ax_windows(app, &miniWin, &mainWin);
+                }
+            }
+        }
+
+        if (miniWin && !mainWin) {
+            if (press_music_window_menu_item(app, @"Music")) {
+                for (int i = 0; i < 20 && !mainWin; i++) {
+                    usleep(20000);
+                    if (miniWin) {
+                        CFRelease(miniWin);
+                        miniWin = NULL;
+                    }
+                    find_music_ax_windows(app, &miniWin, &mainWin);
+                }
+            }
+        }
+
+        if (mainWin) {
+            // Keep main Music window tucked cleanly inside the left pane behind Spotify.
+            double insetW = fmax(760.0, (double)layout->spotify_w - 40.0);
+            double insetH = fmax(560.0, (double)layout->spotify_h - 40.0);
+            set_ax_window_bounds(
+                mainWin,
+                (double)layout->spotify_x + 20.0,
+                (double)layout->spotify_y + 20.0,
+                insetW,
+                insetH
+            );
+        }
+
+        bool ok = false;
+        if (miniWin) {
+            set_ax_window_bounds(
+                miniWin,
+                (double)layout->mini_x,
+                (double)layout->mini_y,
+                (double)layout->mini_w,
+                (double)layout->mini_h
+            );
+            if (bring_to_front) {
+                NSRunningApplication *musicApp =
+                    [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+                reactivate_app(musicApp);
+                AXUIElementPerformAction(miniWin, kAXRaiseAction);
+                usleep(40000);
+            }
+            ok = true;
+        }
+
+        if (miniWin) CFRelease(miniWin);
+        if (mainWin) CFRelease(mainWin);
+        CFRelease(app);
+        if (guard) spotapple_focus_guard_end(guard);
+        return ok;
+    }
+}
+
 
 void spotapple_free_cstr(char *p) {
     if (p) free(p);

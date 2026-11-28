@@ -20,6 +20,19 @@ pub struct MusicStatus {
     pub position_secs: f64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideBySideLayout {
+    pub spotify_x: i32,
+    pub spotify_y: i32,
+    pub spotify_w: i32,
+    pub spotify_h: i32,
+    pub mini_x: i32,
+    pub mini_y: i32,
+    pub mini_w: i32,
+    pub mini_h: i32,
+}
+
 extern "C" {
     fn spotapple_osa_run_source(source_utf8: *const c_char, err_out: *mut *mut c_char) -> *mut c_char;
     fn spotapple_osa_cached(kind: i32, err_out: *mut *mut c_char) -> *mut c_char;
@@ -33,6 +46,12 @@ extern "C" {
         err_out: *mut *mut c_char,
     ) -> bool;
     fn spotapple_post_return_to_pid(pid: i32) -> bool;
+    fn spotapple_compute_side_by_side_layout(out: *mut SideBySideLayout);
+    fn spotapple_arrange_music_windows(
+        layout: *const SideBySideLayout,
+        open_mini_player: bool,
+        bring_to_front: bool,
+    ) -> bool;
     fn spotapple_free_cstr(p: *mut c_char);
 }
 
@@ -154,6 +173,33 @@ pub fn ensure_music_window_visible_background() {
     unsafe { spotapple_ensure_music_unhidden() };
 }
 
+pub fn compute_side_by_side_layout() -> SideBySideLayout {
+    let mut layout = SideBySideLayout {
+        spotify_x: 0,
+        spotify_y: 32,
+        spotify_w: 1020,
+        spotify_h: 840,
+        mini_x: 1030,
+        mini_y: 32,
+        mini_w: 400,
+        mini_h: 400,
+    };
+    unsafe { spotapple_compute_side_by_side_layout(&mut layout) };
+    layout
+}
+
+pub async fn arrange_music_windows(
+    layout: SideBySideLayout,
+    open_mini_player: bool,
+    bring_to_front: bool,
+) -> bool {
+    tokio::task::spawn_blocking(move || unsafe {
+        spotapple_arrange_music_windows(&layout, open_mini_player, bring_to_front)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub async fn ensure_and_clear_temp_playlist(stale_pids: &[String]) -> Result<(), String> {
     let pname = escape_applescript_str(TEMP_PLAYLIST_NAME);
     let mut del_lib = String::new();
@@ -259,7 +305,7 @@ pub async fn find_temp_playlist_recent(expected_title: &str) -> Result<Option<(S
     set pl to user playlist "{pname}"
     set n to count of tracks of pl
     if n = 0 then return ""
-    set startIdx to n - 7
+    set startIdx to n - 3
     if startIdx < 1 then set startIdx to 1
     set outRows to {{}}
     repeat with i from n to startIdx by -1
@@ -411,5 +457,15 @@ mod tests {
         assert_eq!(escape_applescript_str("a\"b\\c\n\td"), "a\\\"b\\\\c  d");
         assert!(is_valid_persistent_id("D37DDFBB19BD16F6"));
         assert!(!is_valid_persistent_id("ABC\" & do shell script \"id"));
+    }
+
+    #[test]
+    fn side_by_side_layout_is_non_overlapping_and_resizable() {
+        let layout = compute_side_by_side_layout();
+        assert!(layout.spotify_w >= 540);
+        assert!(layout.spotify_h >= 300);
+        assert!(layout.mini_w >= 280);
+        assert!(layout.mini_h >= 220);
+        assert!(layout.mini_x > layout.spotify_x + layout.spotify_w);
     }
 }

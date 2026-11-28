@@ -22,6 +22,7 @@ extern "C" {
     static kCFBooleanTrue: CFTypeRef;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
+    fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
@@ -543,8 +544,17 @@ fn find_track_container_fast(win: AXUIElementRef) -> Option<CfRef> {
             fallback_scroll = unsafe { CfRef::from_borrowed(node.as_ptr()) };
         }
         if depth < 14 {
-            for child in ax_children(node.as_ptr()) {
-                queue.push_back((child, depth + 1));
+            let prefer_front = matches!(id.as_deref(), Some("detailsScroller" | "scroller"))
+                || role == "AXSplitGroup";
+            let children = ax_children(node.as_ptr());
+            if prefer_front {
+                for child in children.into_iter().rev() {
+                    queue.push_front((child, depth + 1));
+                }
+            } else {
+                for child in children {
+                    queue.push_back((child, depth + 1));
+                }
             }
         }
     }
@@ -682,24 +692,64 @@ impl std::fmt::Display for AxPlayError {
     }
 }
 
+fn is_mini_player_window(win: AXUIElementRef) -> bool {
+    if ax_title(win)
+        .as_deref()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("Mini Player"))
+    {
+        return true;
+    }
+    ax_identifier(win)
+        .as_deref()
+        .is_some_and(|id| id.contains("MiniPlayer"))
+}
+
+fn push_unique_window(out: &mut Vec<CfRef>, w: CfRef) {
+    let ptr = w.as_ptr();
+    if out
+        .iter()
+        .any(|existing| unsafe { CFEqual(existing.as_ptr(), ptr) != 0 })
+    {
+        return;
+    }
+    out.push(w);
+}
+
 fn collect_candidate_windows(app: AXUIElementRef) -> Vec<CfRef> {
-    let mut out = Vec::new();
+    let mut main_windows = Vec::new();
+    let mut all_windows = Vec::new();
     for w in ax_attr_array(app, "AXWindows") {
-        out.push(w);
+        let is_mini = is_mini_player_window(w.as_ptr());
+        if !is_mini {
+            if let Some(cloned) = unsafe { CfRef::from_borrowed(w.as_ptr()) } {
+                push_unique_window(&mut main_windows, cloned);
+            }
+        }
+        push_unique_window(&mut all_windows, w);
     }
     for attr in ["AXMainWindow", "AXFocusedWindow"] {
         if let Some(w) = ax_attr(app, attr) {
-            out.push(w);
-        }
-    }
-    if out.is_empty() {
-        for ch in ax_children(app) {
-            if ax_role(ch.as_ptr()).as_deref() == Some("AXWindow") {
-                out.push(ch);
+            if !is_mini_player_window(w.as_ptr()) {
+                push_unique_window(&mut main_windows, w);
             }
         }
     }
-    out
+    if !main_windows.is_empty() {
+        return main_windows;
+    }
+    if all_windows.is_empty() {
+        for ch in ax_children(app) {
+            if ax_role(ch.as_ptr()).as_deref() == Some("AXWindow")
+                && !is_mini_player_window(ch.as_ptr())
+            {
+                push_unique_window(&mut main_windows, ch);
+            }
+        }
+        if !main_windows.is_empty() {
+            return main_windows;
+        }
+    }
+    all_windows
 }
 
 pub fn trigger_catalog_play_blocking(
@@ -907,12 +957,6 @@ fn try_trigger_in_window(
     }
 
     let _ = ax_perform(row.as_ptr(), "AXScrollToVisible");
-    for cell in ax_children(row.as_ptr()) {
-        if ax_role(cell.as_ptr()).as_deref() == Some("AXCell") {
-            let _ = ax_perform(cell.as_ptr(), "AXScrollToVisible");
-            break;
-        }
-    }
     let _ = ax_set_selected(row.as_ptr());
 
     let mut row_buttons = Vec::new();
@@ -1029,8 +1073,8 @@ fn try_trigger_in_window(
             }
         }
 
-        // If "Add to Playlist" submenu hasn't materialized TEMP_PLAYLIST_NAME yet, nudge it open once.
-        if !expanded_playlist_submenu && attempt >= 4 {
+        // Expand "Add to Playlist" submenu immediately once seen so TEMP_PLAYLIST_NAME materializes fast.
+        if !expanded_playlist_submenu {
             if let Some(ref sub_item) = playlist_submenu_item {
                 expanded_playlist_submenu = true;
                 unsafe { AXUIElementSetMessagingTimeout(sub_item.as_ptr(), 0.08) };
@@ -1254,7 +1298,7 @@ pub fn search_catalog_lockup_play_blocking(
         if sf.is_some() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(15));
     }
     let sf = sf.ok_or_else(|| {
         AxPlayError::Other("Could not locate Music.app global AXSearchField".to_string())
