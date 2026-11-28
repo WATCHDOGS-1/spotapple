@@ -23,6 +23,7 @@ extern "C" {
     fn spotapple_open_accessibility_settings();
     fn spotapple_show_accessibility_guide();
     fn spotapple_is_adhoc_signed() -> bool;
+    fn spotapple_menubar_is_ready() -> bool;
     fn spotapple_terminate();
     fn spotapple_activate_pid(pid: i32);
 }
@@ -69,6 +70,10 @@ pub fn show_accessibility_guide() {
 
 pub fn is_adhoc_signed() -> bool {
     unsafe { spotapple_is_adhoc_signed() }
+}
+
+pub fn is_ready() -> bool {
+    unsafe { spotapple_menubar_is_ready() }
 }
 
 pub fn accessibility_needed_status() -> &'static str {

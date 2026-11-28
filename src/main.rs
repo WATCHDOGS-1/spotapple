@@ -87,6 +87,15 @@ async fn run_backend(cfg: Config, mut ui_rx: mpsc::UnboundedReceiver<UiCommand>)
 
     let profile_dir = cfg.profile_dir.clone();
     let headless_probe = cfg.headless_probe;
+    if !headless_probe {
+        // Wait briefly for AppKit run loop so NSScreen visibleFrame reflects Dock & notch insets.
+        for _ in 0..40 {
+            if menubar::is_ready() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
     let initial_layout = (!headless_probe).then(applescript::compute_side_by_side_layout);
     let initial_spotify_bounds = initial_layout.map(|l| cdp::WindowBounds {
         x: l.spotify_x,

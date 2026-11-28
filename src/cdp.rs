@@ -775,6 +775,7 @@ impl BrowserHandle {
         }
 
         let mut window_id: Option<i64> = None;
+        let mut window_state: Option<String> = None;
         for _ in 0..8 {
             let Ok(Some(Ok(msg))) =
                 tokio::time::timeout(Duration::from_millis(500), ws.next()).await
@@ -785,6 +786,10 @@ impl BrowserHandle {
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                     if val.get("id").and_then(|v| v.as_u64()) == Some(1) {
                         window_id = val.pointer("/result/windowId").and_then(|v| v.as_i64());
+                        window_state = val
+                            .pointer("/result/bounds/windowState")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
                         break;
                     }
                 }
@@ -792,15 +797,31 @@ impl BrowserHandle {
         }
 
         if let Some(wid) = window_id {
-            // Ensure window exits maximized/fullscreen state before setting explicit resizable bounds.
-            let normalize = json!({
-                "id": 2,
-                "method": "Browser.setWindowBounds",
-                "params": {
-                    "windowId": wid,
-                    "bounds": {"windowState": "normal"}
+            if window_state.as_deref() != Some("normal") {
+                let normalize = json!({
+                    "id": 2,
+                    "method": "Browser.setWindowBounds",
+                    "params": {
+                        "windowId": wid,
+                        "bounds": {"windowState": "normal"}
+                    }
+                });
+                let _ = ws.send(Message::Text(normalize.to_string().into())).await;
+                for _ in 0..6 {
+                    let Ok(Some(Ok(Message::Text(txt)))) =
+                        tokio::time::timeout(Duration::from_millis(250), ws.next()).await
+                    else {
+                        break;
+                    };
+                    if serde_json::from_str::<Value>(&txt)
+                        .ok()
+                        .and_then(|v| v.get("id")?.as_u64())
+                        == Some(2)
+                    {
+                        break;
+                    }
                 }
-            });
+            }
             let set_rect = json!({
                 "id": 3,
                 "method": "Browser.setWindowBounds",
@@ -814,9 +835,22 @@ impl BrowserHandle {
                     }
                 }
             });
-            let _ = ws.send(Message::Text(normalize.to_string().into())).await;
-            let _ = ws.send(Message::Text(set_rect.to_string().into())).await;
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            if ws.send(Message::Text(set_rect.to_string().into())).await.is_ok() {
+                for _ in 0..6 {
+                    let Ok(Some(Ok(Message::Text(txt)))) =
+                        tokio::time::timeout(Duration::from_millis(350), ws.next()).await
+                    else {
+                        break;
+                    };
+                    if serde_json::from_str::<Value>(&txt)
+                        .ok()
+                        .and_then(|v| v.get("id")?.as_u64())
+                        == Some(3)
+                    {
+                        break;
+                    }
+                }
+            }
         }
         let _ = ws.close(None).await;
     }

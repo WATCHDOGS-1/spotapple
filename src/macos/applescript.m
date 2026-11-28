@@ -211,6 +211,8 @@ void spotapple_focus_guard_end(void *raw_token) {
     }
 }
 
+static void spotapple_tuck_main_music_window_if_misplaced(void);
+
 bool spotapple_open_url_background(const char *url_utf8, bool restore_focus, char **err_out) {
     if (!url_utf8) return false;
     @autoreleasepool {
@@ -250,6 +252,7 @@ bool spotapple_open_url_background(const char *url_utf8, bool restore_focus, cha
                }];
 
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)));
+        spotapple_tuck_main_music_window_if_misplaced();
         if (guard) {
             spotapple_focus_guard_end(guard);
         }
@@ -293,6 +296,9 @@ typedef struct {
     int32_t mini_w;
     int32_t mini_h;
 } SpotAppleLayout;
+
+static SpotAppleLayout g_last_layout = {0};
+static bool g_has_last_layout = false;
 
 void spotapple_compute_side_by_side_layout(SpotAppleLayout *out) {
     if (!out) return;
@@ -457,8 +463,73 @@ static void set_ax_window_bounds(AXUIElementRef win, double x, double y, double 
     }
 }
 
+static bool read_ax_window_bounds(AXUIElementRef win, CGRect *outRect) {
+    if (!win || !outRect) return false;
+    CFTypeRef posRef = NULL;
+    CFTypeRef sizeRef = NULL;
+    if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &posRef) != kAXErrorSuccess || !posRef) {
+        return false;
+    }
+    if (AXUIElementCopyAttributeValue(win, kAXSizeAttribute, &sizeRef) != kAXErrorSuccess || !sizeRef) {
+        CFRelease(posRef);
+        return false;
+    }
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    bool ok = AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &pt) &&
+              AXValueGetValue((AXValueRef)sizeRef, kAXValueTypeCGSize, &sz);
+    CFRelease(posRef);
+    CFRelease(sizeRef);
+    if (ok) {
+        *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    }
+    return ok;
+}
+
+static void spotapple_tuck_main_music_window_if_misplaced(void) {
+    if (!g_has_last_layout || !AXIsProcessTrusted() || spotapple_is_music_frontmost()) {
+        return;
+    }
+    int32_t pid = spotapple_music_pid();
+    if (pid <= 0) return;
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+    if (!app) return;
+    AXUIElementSetMessagingTimeout(app, 0.35f);
+
+    AXUIElementRef miniWin = NULL;
+    AXUIElementRef mainWin = NULL;
+    find_music_ax_windows(app, &miniWin, &mainWin);
+    if (mainWin) {
+        CGRect cur = CGRectZero;
+        if (read_ax_window_bounds(mainWin, &cur)) {
+            bool offscreenOrOverlapping =
+                cur.origin.x < (double)g_last_layout.spotify_x ||
+                cur.origin.y > (double)g_last_layout.spotify_y + 120.0 ||
+                (cur.origin.x + cur.size.width) > (double)g_last_layout.mini_x - 2.0 ||
+                cur.size.width < 600.0 ||
+                cur.size.height < 400.0;
+            if (offscreenOrOverlapping) {
+                double insetW = fmax(760.0, (double)g_last_layout.spotify_w - 40.0);
+                double insetH = fmax(560.0, (double)g_last_layout.spotify_h - 40.0);
+                set_ax_window_bounds(
+                    mainWin,
+                    (double)g_last_layout.spotify_x + 20.0,
+                    (double)g_last_layout.spotify_y + 20.0,
+                    insetW,
+                    insetH
+                );
+            }
+        }
+    }
+    if (miniWin) CFRelease(miniWin);
+    if (mainWin) CFRelease(mainWin);
+    CFRelease(app);
+}
+
 bool spotapple_arrange_music_windows(const SpotAppleLayout *layout, bool open_mini_player, bool bring_to_front) {
     if (!layout || !AXIsProcessTrusted()) return false;
+    g_last_layout = *layout;
+    g_has_last_layout = true;
     @autoreleasepool {
         int32_t pid = spotapple_music_pid();
         if (pid <= 0) return false;

@@ -60,10 +60,13 @@ bool spotapple_is_adhoc_signed(void) {
     }
 }
 
+static volatile bool g_app_ready = false;
+
 @interface SpotAppleMenuDelegate : NSObject <NSApplicationDelegate>
 - (void)onToggle:(id)sender;
 - (void)onOpenSpotify:(id)sender;
 - (void)onOpenMusic:(id)sender;
+- (void)onArrangeWindows:(id)sender;
 - (void)onRefreshLibrary:(id)sender;
 - (void)onGrantAccessibility:(id)sender;
 - (void)onDismissAxPanel:(id)sender;
@@ -74,6 +77,7 @@ bool spotapple_is_adhoc_signed(void) {
 @implementation SpotAppleMenuDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    g_app_ready = true;
 
     g_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton *btn = g_status_item.button;
@@ -197,6 +201,10 @@ bool spotapple_is_adhoc_signed(void) {
 @end
 
 static SpotAppleMenuDelegate *g_delegate = nil;
+
+bool spotapple_menubar_is_ready(void) {
+    return g_app_ready;
+}
 
 void spotapple_run_app(SpotAppleActionCallback cb) {
     @autoreleasepool {
